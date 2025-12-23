@@ -1,0 +1,124 @@
+import { useEffect, useRef, useState } from "react";
+
+interface WebSocketMessage {
+  type: "metrics" | "server_status" | "trigger_alert" | "command_completed" | "log_update";
+  serverId: string;
+  data?: {
+    status?: string;
+    server?: { name: string };
+    trigger?: { name: string };
+    [key: string]: any;
+  };
+  status?: string;
+  commandId?: string;
+  command?: string;
+  success?: boolean;
+  error?: string;
+  streamId?: string;
+  lines?: string[];
+}
+
+interface UseWebSocketReturn {
+  isConnected: boolean;
+  lastMessage: WebSocketMessage | null;
+}
+
+export function useWebSocket(enabled: boolean = true): UseWebSocketReturn {
+  const [isConnected, setIsConnected] = useState(false);
+  const [lastMessage, setLastMessage] = useState<WebSocketMessage | null>(null);
+  const ws = useRef<WebSocket | null>(null);
+  const reconnectTimeout = useRef<NodeJS.Timeout | null>(null);
+  const reconnectAttempts = useRef(0);
+  const isMounted = useRef(true);
+  const maxReconnectDelay = 10000; // 10 seconds
+
+  useEffect(() => {
+    if (!enabled) return;
+    
+    isMounted.current = true;
+
+    const getReconnectDelay = () => {
+      const baseDelay = Math.min(1000 * Math.pow(2, reconnectAttempts.current), maxReconnectDelay);
+      const jitter = baseDelay * (0.5 + Math.random()); // Теперь даёт 50-150%
+      return Math.floor(Math.min(jitter, maxReconnectDelay)); // Не превышаем max
+    };
+
+    const connect = () => {
+      if (!isMounted.current) return;
+      
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws`;
+
+      try {
+        ws.current = new WebSocket(wsUrl);
+
+        ws.current.onopen = () => {
+          if (!isMounted.current) return;
+          reconnectAttempts.current = 0;
+          console.log("WebSocket successfully connected/reconnected");
+          setIsConnected(true);
+        };
+
+        ws.current.onmessage = (event) => {
+          if (!isMounted.current) return;
+          try {
+            const message: WebSocketMessage = JSON.parse(event.data);
+            setLastMessage(message);
+          } catch (error) {
+            console.error("Failed to parse WebSocket message:", error);
+          }
+        };
+
+        ws.current.onerror = (error) => {
+          console.error("WebSocket error:", error);
+        };
+
+        ws.current.onclose = () => {
+          if (!isMounted.current) return;
+          
+          console.log("WebSocket disconnected");
+          setIsConnected(false);
+          
+          const delay = getReconnectDelay();
+          reconnectAttempts.current++;
+          console.log(`WebSocket connection failed, retrying in ${delay / 1000}s (attempt ${reconnectAttempts.current})`);
+          
+          reconnectTimeout.current = setTimeout(() => {
+            if (isMounted.current) {
+              connect();
+            }
+          }, delay);
+        };
+      } catch (error) {
+        console.error("Failed to create WebSocket:", error);
+        if (!isMounted.current) return;
+        
+        const delay = getReconnectDelay();
+        reconnectAttempts.current++;
+        console.log(`WebSocket connection failed, retrying in ${delay / 1000}s (attempt ${reconnectAttempts.current})`);
+        reconnectTimeout.current = setTimeout(() => {
+          if (isMounted.current) {
+            connect();
+          }
+        }, delay);
+      }
+    };
+
+    connect();
+
+    return () => {
+      isMounted.current = false;
+      if (reconnectTimeout.current) {
+        clearTimeout(reconnectTimeout.current);
+      }
+      if (ws.current) {
+        ws.current.close();
+      }
+    };
+  }, [enabled]);
+
+  return {
+    isConnected,
+    lastMessage,
+  };
+}

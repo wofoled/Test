@@ -1,0 +1,78 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: productivity-hub-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-productivity}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_strong_password_here}
+      POSTGRES_DB: ${POSTGRES_DB:-productivity_hub}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-productivity}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: productivity-hub-app
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4500:4500"
+    environment:
+      NODE_ENV: production
+      PORT: 4500
+      DATABASE_URL: postgresql://${POSTGRES_USER:-productivity}:${POSTGRES_PASSWORD:-changeme_strong_password_here}@postgres:5432/${POSTGRES_DB:-productivity_hub}
+      POSTGRES_USER: ${POSTGRES_USER:-productivity}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_strong_password_here}
+      POSTGRES_DB: ${POSTGRES_DB:-productivity_hub}
+      SESSION_SECRET: ${SESSION_SECRET}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      CSRF_SECRET: ${CSRF_SECRET}
+      MASTER_PASSWORD: ${MASTER_PASSWORD}
+      USE_SECURE_COOKIES: ${USE_SECURE_COOKIES:-false}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      DISABLE_CSP: ${DISABLE_CSP:-false}
+      METRICS_RETENTION_DAYS: ${METRICS_RETENTION_DAYS:-30}
+      ALERT_HISTORY_RETENTION_DAYS: ${ALERT_HISTORY_RETENTION_DAYS:-90}
+      AUDIT_LOGS_RETENTION_DAYS: ${AUDIT_LOGS_RETENTION_DAYS:-180}
+      BACKUP_INTERVAL: "${BACKUP_INTERVAL:-0 2 * * *}"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    volumes:
+      - ./dist:/app/dist
+      - ./node_modules:/app/node_modules
+      - ./shared:/app/shared
+      - ./server:/app/server
+      - ./monitoring_agent.py:/app/monitoring_agent.py
+      - ./install-agent.sh:/app/install-agent.sh
+      - ./agent.sh:/app/agent.sh
+      - ./package.json:/app/package.json
+      - ./package-lock.json:/app/package-lock.json
+      - ./uploads:/app/uploads
+      - ./backups:/app/backups
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:4500/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+
+volumes:
+  postgres_data:
+
+networks:
+  app-network:
+    driver: bridge

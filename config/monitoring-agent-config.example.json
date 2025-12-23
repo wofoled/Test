@@ -1,0 +1,8 @@
+{
+  "server_url": "https://your-replit-app.replit.app/api/metrics",
+  "api_key": "your-api-key-here",
+  "interval": 60,
+  "enabled_metrics": ["cpu", "ram", "disk", "network", "system", "docker"],
+  "collect_all_processes": true,
+  "process_collection_limit": 100
+}

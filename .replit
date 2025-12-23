@@ -1,0 +1,117 @@
+modules = ["nodejs-20", "web", "python-3.11", "python3", "postgresql-16"]
+run = "npm run dev"
+hidden = [".config", ".git", "generated-icon.png", "node_modules", "dist"]
+
+[nix]
+channel = "stable-24_05"
+packages = ["sshpass", "openssh"]
+
+[[workflow]]
+name = "Production"
+run = "npm run start"
+
+[[workflow]]
+name = "Monitoring Agent"
+run = "python3 monitoring_agent.py"
+
+[[workflow]]
+name = "Production + Agent"
+run = "NODE_ENV=production npm run start & python3 monitoring_agent.py & wait"
+
+# Конфигурация для deployment
+[deployment]
+deploymentTarget = "autoscale"
+build = ["npm", "run", "build"]
+run = ["npm", "run", "start"]
+
+# Порты
+[[ports]]
+localPort = 5000
+externalPort = 80
+
+[[ports]]
+localPort = 33405
+externalPort = 8099
+
+[[ports]]
+localPort = 34219
+externalPort = 3000
+
+[[ports]]
+localPort = 34341
+externalPort = 3002
+
+[[ports]]
+localPort = 34621
+externalPort = 5000
+
+[[ports]]
+localPort = 35093
+externalPort = 8008
+
+[[ports]]
+localPort = 35629
+externalPort = 6800
+
+[[ports]]
+localPort = 36153
+externalPort = 3003
+
+[[ports]]
+localPort = 36667
+externalPort = 8000
+
+[[ports]]
+localPort = 36931
+externalPort = 8081
+
+[[ports]]
+localPort = 39185
+externalPort = 3001
+
+[[ports]]
+localPort = 39629
+externalPort = 4200
+
+[[ports]]
+localPort = 40063
+externalPort = 6000
+
+[[ports]]
+localPort = 41661
+externalPort = 8080
+
+[[ports]]
+localPort = 43337
+externalPort = 9000
+
+[[ports]]
+localPort = 44737
+externalPort = 5173
+
+[env]
+PORT = "5000"
+
+[workflows]
+runButton = "Start"
+
+[[workflows.workflow]]
+name = "Start"
+mode = "parallel"
+author = 48772276
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "npm run dev"
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "python3 monitoring_agent.py"
+
+[userenv]
+
+[userenv.development]
+PANEL_HOST = "95.215.56.168"
+PANEL_USER = "root"
+AGENT_HOST = "144.31.18.246"
+AGENT_USER = "root"

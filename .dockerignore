@@ -1,0 +1,82 @@
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Build artifacts (будут скопированы явно в Dockerfile)
+# dist - будет скопирован
+# node_modules - будет скопирован
+
+# Source files (уже скомпилированы в dist/)
+client
+server
+!server/scripts
+
+# TypeScript config (не нужны в production)
+tsconfig.json
+tsconfig.server.json
+
+# Build configs (не нужны в production)
+vite.config.ts
+tailwind.config.ts
+postcss.config.js
+
+# Replit specific
+.replit
+replit.nix
+.cache
+
+# Development
+.env
+.env.local
+.env.development
+
+# Logs
+logs
+*.log
+npm-debug.log*
+
+# Backups (volume mount)
+backups
+
+# Uploads (volume mount)
+uploads/*
+!uploads/.gitkeep
+
+# Documentation
+*.md
+!replit.md
+!README.md
+
+# Package manager lock files (package.json и package-lock.json будут скопированы)
+yarn.lock
+pnpm-lock.yaml
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+coverage
+.nyc_output
+
+# Temp files
+tmp
+temp
+*.tmp
+
+# Build script (для Replit)
+build-for-deploy.sh
+panpan.tar.gz
+
+# Python cache
+__pycache__
+*.pyc
+*.pyo
