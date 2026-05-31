@@ -53,6 +53,9 @@ import shutil
 import logging
 import ssl
 import urllib3
+import concurrent.futures
+import shlex
+import re
 from logging.handlers import RotatingFileHandler
 from datetime import datetime, UTC
 from dotenv import load_dotenv
@@ -66,7 +69,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 load_dotenv()
 
-AGENT_VERSION = "1.2.1"
+AGENT_VERSION = "1.2.3"
 
 _ws_client: Optional[Any] = None
 
@@ -97,7 +100,7 @@ def setup_logger() -> logging.Logger:
     handler = RotatingFileHandler(
         log_file,
         maxBytes=31457280,  # 30MB
-        backupCount=1
+        backupCount=3
     )
     
     # Set log format
@@ -123,7 +126,7 @@ ALLOWED_COMMANDS = {
     'process': ['list', 'kill', 'search'],
     'logs': ['view', 'read', 'tail', 'tail_stop', 'download'],
     'network': ['connections', 'listening_ports', 'list_ports', 'list_connections', 'ping'],
-    'file': ['list', 'view', 'read', 'write', 'stat'],
+    'file': ['list', 'view', 'read', 'write', 'stat', 'delete'],
     'backup': ['status', 'list'],
     'shell': ['execute'],
     'terminal': ['start', 'input', 'resize', 'stop'],
@@ -184,10 +187,16 @@ class CommandHandler:
                 "error": f"Command not allowed: {command_type}.{action}"
             }
         
-        handler_name = f"handle_{command_type}_{action}"
-        handler = getattr(self, handler_name, None)
+        # Try both specific and general handlers
+        handler_names = [f"handle_{command_type}_{action}", f"handle_{action}"]
+        handler = None
+        for name in handler_names:
+            h = getattr(self, name, None)
+            if h and callable(h):
+                handler = h
+                break
         
-        if not handler or not callable(handler):
+        if not handler:
             return {
                 "success": False,
                 "error": f"Handler not implemented: {command_type}.{action}"
@@ -357,27 +366,85 @@ class CommandHandler:
     
     def handle_docker_exec(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Execute command in Docker container"""
+        import concurrent.futures
         try:
             client = _get_docker_client()
             container = client.containers.get(params['containerId'])
-            
+
             command = params['command']
             workdir = params.get('workDir')
             user = params.get('user')
-            
-            exec_result = container.exec_run(  # type: ignore[union-attr]
-                command,
-                workdir=workdir,
-                user=user
-            )
-            
+            timeout = int(params.get('timeout', 30))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(
+                    container.exec_run,  # type: ignore[union-attr]
+                    command,
+                    workdir=workdir,
+                    user=user
+                )
+                try:
+                    exec_result = future.result(timeout=timeout)
+                except concurrent.futures.TimeoutError:
+                    raise Exception(f"Command timed out after {timeout}s")
+
             return {
                 "exitCode": exec_result.exit_code,
-                "output": exec_result.output.decode('utf-8')
+                "output": exec_result.output.decode('utf-8', errors='replace')
             }
         except Exception as e:
             raise Exception(f"Failed to execute command: {str(e)}")
     
+    def handle_docker_logs_stream(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Stream Docker container logs via WebSocket; sends logs_stream_output events"""
+        session_id = params.get('sessionId')
+        container_id = params.get('containerId')
+        if not session_id or not container_id:
+            raise Exception("sessionId and containerId are required")
+        if session_id in self.log_streams:
+            raise Exception(f"Log stream {session_id} already active")
+
+        client = _get_docker_client()
+        container = client.containers.get(container_id)
+        tail = params.get('tail', 50)
+
+        self.log_streams[session_id] = True  # sentinel — thread checks membership, not value
+
+        def _stream_docker():
+            try:
+                for chunk in container.logs(stream=True, follow=True, tail=tail):  # type: ignore[union-attr]
+                    if session_id not in self.log_streams:
+                        break
+                    if self.ws_client:
+                        self.ws_client.send_message({
+                            'type': 'logs_stream_output',
+                            'sessionId': session_id,
+                            'line': chunk.decode('utf-8', errors='replace').rstrip('\n')
+                        })
+            except Exception as exc:
+                if session_id in self.log_streams and self.ws_client:
+                    try:
+                        self.ws_client.send_message({
+                            'type': 'logs_stream_error',
+                            'sessionId': session_id,
+                            'error': str(exc)
+                        })
+                    except Exception:
+                        pass
+            finally:
+                self.log_streams.pop(session_id, None)
+
+        threading.Thread(target=_stream_docker, daemon=True).start()
+        return {"message": f"Log stream started for container {container_id}", "sessionId": session_id}
+
+    def handle_docker_logs_stream_stop(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Stop an active Docker log stream"""
+        session_id = params.get('sessionId')
+        if not session_id:
+            raise Exception("sessionId is required")
+        removed = self.log_streams.pop(session_id, None)
+        return {"message": f"Log stream {session_id} {'stopped' if removed is not None else 'not found'}"}
+
     def handle_docker_inspect(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Inspect Docker container"""
         try:
@@ -433,18 +500,26 @@ class CommandHandler:
     
     def handle_docker_pull_image(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Pull Docker image from registry"""
+        import concurrent.futures
         try:
             client = _get_docker_client()
-            
+
             image_name = params.get('image')
             tag = params.get('tag', 'latest')
-            
+            timeout = int(params.get('timeout', 600))  # 10 min default for large images
+
             if not image_name:
                 raise Exception("Image name is required")
-            
+
             full_image = f"{image_name}:{tag}"
-            image = client.images.pull(image_name, tag=tag)
-            
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(client.images.pull, image_name, tag=tag)
+                try:
+                    image = future.result(timeout=timeout)
+                except concurrent.futures.TimeoutError:
+                    raise Exception(f"Image pull timed out after {timeout}s")
+
             return {
                 "message": f"Image {full_image} pulled successfully",
                 "id": getattr(image, 'short_id', '').replace('sha256:', ''),
@@ -518,6 +593,7 @@ class CommandHandler:
                 ['systemctl', 'list-units', '--type=service', '--all', '--no-pager', '--plain'],
                 capture_output=True,
                 text=True,
+                timeout=30,
                 check=True
             )
             
@@ -543,7 +619,7 @@ class CommandHandler:
         """Start systemd service"""
         try:
             import subprocess
-            subprocess.run(['systemctl', 'start', params['name']], check=True)
+            subprocess.run(['systemctl', 'start', params['name']], check=True, timeout=60)
             return {"message": f"Service {params['name']} started"}
         except Exception as e:
             raise Exception(f"Failed to start service: {str(e)}")
@@ -552,7 +628,7 @@ class CommandHandler:
         """Stop systemd service"""
         try:
             import subprocess
-            subprocess.run(['systemctl', 'stop', params['name']], check=True)
+            subprocess.run(['systemctl', 'stop', params['name']], check=True, timeout=60)
             return {"message": f"Service {params['name']} stopped"}
         except Exception as e:
             raise Exception(f"Failed to stop service: {str(e)}")
@@ -561,7 +637,7 @@ class CommandHandler:
         """Restart systemd service"""
         try:
             import subprocess
-            subprocess.run(['systemctl', 'restart', params['name']], check=True)
+            subprocess.run(['systemctl', 'restart', params['name']], check=True, timeout=60)
             return {"message": f"Service {params['name']} restarted"}
         except Exception as e:
             raise Exception(f"Failed to restart service: {str(e)}")
@@ -570,7 +646,7 @@ class CommandHandler:
         """Enable systemd service at boot"""
         try:
             import subprocess
-            subprocess.run(['systemctl', 'enable', params['name']], check=True)
+            subprocess.run(['systemctl', 'enable', params['name']], check=True, timeout=30)
             return {"message": f"Service {params['name']} enabled at boot"}
         except Exception as e:
             raise Exception(f"Failed to enable service: {str(e)}")
@@ -579,7 +655,7 @@ class CommandHandler:
         """Disable systemd service at boot"""
         try:
             import subprocess
-            subprocess.run(['systemctl', 'disable', params['name']], check=True)
+            subprocess.run(['systemctl', 'disable', params['name']], check=True, timeout=30)
             return {"message": f"Service {params['name']} disabled at boot"}
         except Exception as e:
             raise Exception(f"Failed to disable service: {str(e)}")
@@ -591,7 +667,8 @@ class CommandHandler:
             result = subprocess.run(
                 ['systemctl', 'status', params['name']],
                 capture_output=True,
-                text=True
+                text=True,
+                timeout=30
             )
             
             return {
@@ -606,7 +683,7 @@ class CommandHandler:
         """Reload systemd service configuration"""
         try:
             import subprocess
-            subprocess.run(['systemctl', 'reload', params['name']], check=True)
+            subprocess.run(['systemctl', 'reload', params['name']], check=True, timeout=30)
             return {"message": f"Configuration reloaded for {params['name']}"}
         except Exception as e:
             raise Exception(f"Failed to reload service: {str(e)}")
@@ -620,6 +697,7 @@ class CommandHandler:
                 ['journalctl', '-u', params['name'], '-n', str(lines), '--no-pager'],
                 capture_output=True,
                 text=True,
+                timeout=30,
                 check=True
             )
             
@@ -781,21 +859,29 @@ class CommandHandler:
             job_count = 0
             new_lines = []
             found = False
+            pending_non_job_lines: List[str] = []  # Buffer comments/blanks before next job entry
+
             for line in lines:
                 is_cron_job, is_disabled, schedule, command = self._parse_cron_line(line)
-                
+
                 if is_cron_job:
                     if job_count == idx:
                         found = True
+                        pending_non_job_lines = []  # Drop the comment block preceding this job
                     else:
+                        new_lines.extend(pending_non_job_lines)
                         new_lines.append(line)
+                        pending_non_job_lines = []
                     job_count += 1
                 else:
-                    new_lines.append(line)
-            
+                    pending_non_job_lines.append(line)
+
+            # Trailing non-job lines after the last cron entry (e.g. trailing blank) — keep
+            new_lines.extend(pending_non_job_lines)
+
             if not found:
                 raise Exception("Cron job not found")
-            
+
             has_jobs = any(self._parse_cron_line(line)[0] for line in new_lines)
             
             if has_jobs:
@@ -967,15 +1053,17 @@ class CommandHandler:
             
             if not target_command:
                 raise Exception("Cron job not found")
-            
+
+            timeout = int(params.get('timeout', 300))  # default 5 min; caller can pass 'timeout' to override
+
             result = subprocess.run(
                 target_command,
                 shell=True,
                 capture_output=True,
                 text=True,
-                timeout=60
+                timeout=timeout
             )
-            
+
             return {
                 "message": "Cron job executed",
                 "output": result.stdout[:5000] if result.stdout else "",
@@ -984,7 +1072,7 @@ class CommandHandler:
             }
         except subprocess.TimeoutExpired:
             return {
-                "message": "Cron job execution timed out (60s limit)",
+                "message": f"Cron job execution timed out ({params.get('timeout', 300)}s limit)",
                 "exitCode": -1
             }
         except Exception as e:
@@ -1005,7 +1093,7 @@ class CommandHandler:
                         "percent": usage.percent,
                         "mountpoint": partition.mountpoint
                     })
-                except:
+                except Exception:
                     continue
             
             return {"disks": disks}
@@ -1048,18 +1136,18 @@ class CommandHandler:
             details = {}
             
             try:
-                result = subprocess.run(['apt-get', 'clean'], capture_output=True)
+                result = subprocess.run(['apt-get', 'clean'], capture_output=True, timeout=30)
                 if result.returncode == 0:
                     details["aptCache"] = "cleaned"
-            except:
-                pass
+            except Exception as _e:
+                logger.debug(f"[CLEANUP] apt-get clean skipped: {_e}")
             
             try:
-                result = subprocess.run(['journalctl', '--vacuum-time=7d'], capture_output=True)
+                result = subprocess.run(['journalctl', '--vacuum-time=7d'], capture_output=True, timeout=30)
                 if result.returncode == 0:
                     details["logs"] = "cleaned (older than 7 days)"
-            except:
-                pass
+            except Exception as _e:
+                logger.debug(f"[CLEANUP] journalctl vacuum skipped: {_e}")
             
             return {
                 "success": True,
@@ -1101,51 +1189,56 @@ class CommandHandler:
             return {"files": files}
         except Exception as e:
             raise Exception(f"Failed to find large files: {str(e)}")
-    
-    def _get_practical_status(self, os_status: str, cpu_percent: float) -> str:
-        """
-        Determine practical process status based on OS status and CPU activity.
-        
-        In Linux, most processes show as 'sleeping' even when actively working,
-        because they're waiting for I/O, network, or other events between CPU bursts.
-        This function provides a more user-friendly status:
-        
-        - 'running': Process is actively using CPU (cpu > 0) OR OS reports 'running'
-        - 'sleeping': Process is truly idle (no CPU usage, OS reports sleeping/idle)
-        - 'disk-sleep': Process waiting for disk I/O (uninterruptible sleep)
-        - 'stopped', 'zombie', 'dead': Keep as-is (terminal states)
-        """
-        os_status = (os_status or 'unknown').lower()
-        
-        # Terminal/special states - keep as-is
-        if os_status in ['stopped', 'zombie', 'dead', 'tracing-stop']:
-            return os_status
-        
-        # Disk I/O wait - keep as disk-sleep
-        if os_status in ['disk-sleep', 'uninterruptible']:
-            return 'disk-sleep'
-        
-        # If OS says running, it's running
-        if os_status == 'running':
-            return 'running'
-        
-        # Key logic: if process has CPU activity, it's "running" from user perspective
-        # even if OS shows it as sleeping (which is normal between CPU bursts)
-        if cpu_percent is not None and cpu_percent > 0:
-            return 'running'
-        
-        # Truly idle processes
-        if os_status in ['sleeping', 'idle', 'waiting', 'parked', 'waking']:
-            return 'sleeping'
-        
-        return os_status if os_status else 'unknown'
+
+    def handle_system_update_packages(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Update system packages using the available package manager"""
+        import subprocess
+
+        def detect_package_manager() -> Optional[str]:
+            for pm in ['apt-get', 'dnf', 'yum', 'pacman', 'zypper']:
+                if shutil.which(pm):
+                    return pm
+            return None
+
+        pm = detect_package_manager()
+        if not pm:
+            raise Exception("No supported package manager found (apt-get, dnf, yum, pacman, zypper)")
+
+        cmd_map: Dict[str, List[str]] = {
+            'apt-get': ['apt-get', 'upgrade', '-y'],
+            'dnf':     ['dnf', 'upgrade', '-y'],
+            'yum':     ['yum', 'update', '-y'],
+            'pacman':  ['pacman', '-Syu', '--noconfirm'],
+            'zypper':  ['zypper', 'update', '-y'],
+        }
+
+        try:
+            if pm == 'apt-get':
+                subprocess.run(['apt-get', 'update'], capture_output=True, timeout=120)
+
+            result = subprocess.run(
+                cmd_map[pm],
+                capture_output=True,
+                text=True,
+                timeout=600
+            )
+            return {
+                "success": result.returncode == 0,
+                "packageManager": pm,
+                "output": result.stdout[-4000:] if result.stdout else "",
+                "error": result.stderr[-2000:] if result.stderr else "",
+                "exitCode": result.returncode
+            }
+        except subprocess.TimeoutExpired:
+            raise Exception("Package update timed out (10 min limit)")
 
     def handle_process_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """List running processes with extended information"""
         try:
             sort_by = params.get('sortBy', 'cpu')
             sort_order = params.get('sortOrder', 'desc')
-            limit = params.get('limit', 0)  # 0 = unlimited
+            limit = params.get('limit', 500)  # 0 = unlimited, but default to 500 for safety
+            if limit == 0: limit = 1000 # Hard cap for protection
             search = params.get('search', '').lower()
             status_filter = params.get('statusFilter', 'all')
             
@@ -1170,7 +1263,7 @@ class CommandHandler:
                     # Get practical status based on OS status + CPU activity
                     os_status = pinfo['status'] or 'unknown'
                     cpu_percent = pinfo['cpu_percent'] or 0
-                    proc_status = self._get_practical_status(os_status, cpu_percent)
+                    proc_status = get_practical_process_status(os_status, cpu_percent)
                     
                     # Filter by status (using practical status)
                     if status_filter != 'all':
@@ -1263,11 +1356,35 @@ class CommandHandler:
         try:
             import signal
             pid = params['pid']
+            
+            # Security checks
+            if pid <= 1:
+                raise Exception(f"Action denied: Cannot kill system process {pid}")
+            
+            my_pid = os.getpid()
+            if pid == my_pid:
+                raise Exception("Action denied: Agent cannot kill itself")
+            
             signal_name = params.get('signal', 'TERM')
-            
             sig = getattr(signal, f'SIG{signal_name}', signal.SIGTERM)
+
+            # Guard against PID reuse: verify process still exists before sending signal
+            expected_name = params.get('name')
+            try:
+                proc = psutil.Process(pid)
+                if expected_name:
+                    actual_name = proc.name()
+                    if actual_name != expected_name:
+                        raise Exception(
+                            f"PID {pid} name mismatch: expected '{expected_name}', "
+                            f"got '{actual_name}' — refusing kill to prevent PID-reuse accident"
+                        )
+            except psutil.NoSuchProcess:
+                raise Exception(f"Process {pid} no longer exists")
+            except psutil.AccessDenied:
+                pass  # Cannot verify name — proceed anyway
+
             os.kill(pid, sig)
-            
             return {"message": f"Process {pid} killed with {signal_name}"}
         except Exception as e:
             raise Exception(f"Failed to kill process: {str(e)}")
@@ -1275,15 +1392,22 @@ class CommandHandler:
     def handle_network_connections(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """List network connections"""
         try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(psutil.net_connections, 'inet')
+                try:
+                    raw_conns = future.result(timeout=10)
+                except concurrent.futures.TimeoutError:
+                    raise Exception("net_connections timed out after 10s")
+            
             connections = []
-            for conn in psutil.net_connections(kind='inet'):
+            for conn in raw_conns:
                 try:
                     proc_name = ""
                     if conn.pid:
                         try:
                             proc = psutil.Process(conn.pid)
                             proc_name = proc.name()
-                        except:
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
                             pass
                     
                     connections.append({
@@ -1294,7 +1418,7 @@ class CommandHandler:
                         "pid": conn.pid,
                         "process": proc_name
                     })
-                except:
+                except Exception:
                     continue
             
             return {"connections": connections}
@@ -1304,8 +1428,20 @@ class CommandHandler:
     def handle_network_listening_ports(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """List listening ports"""
         try:
+            limit = params.get('limit', 100)
+            if limit > 500: limit = 500 # Protection against massive port lists
+            
             ports = []
-            for conn in psutil.net_connections(kind='inet'):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(psutil.net_connections, 'inet')
+                try:
+                    connections = future.result(timeout=10)
+                except concurrent.futures.TimeoutError:
+                    raise Exception("net_connections timed out after 10s")
+            
+            for conn in connections:
+                if len(ports) >= limit: break
+                
                 if conn.status == 'LISTEN':
                     try:
                         proc_name = ""
@@ -1313,7 +1449,7 @@ class CommandHandler:
                             try:
                                 proc = psutil.Process(conn.pid)
                                 proc_name = proc.name()
-                            except:
+                            except (psutil.NoSuchProcess, psutil.AccessDenied):
                                 pass
                         
                         laddr = conn.laddr
@@ -1325,7 +1461,7 @@ class CommandHandler:
                                 "pid": conn.pid,
                                 "process": proc_name
                             })
-                    except:
+                    except Exception:
                         continue
             
             return {"ports": ports}
@@ -1335,10 +1471,36 @@ class CommandHandler:
     def handle_network_list_ports(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Alias for list listening ports"""
         return self.handle_network_listening_ports(params)
-    
+
     def handle_network_list_connections(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Alias for list connections"""
         return self.handle_network_connections(params)
+
+    def handle_network_ping(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Ping a host and return latency results"""
+        import subprocess
+        host = params.get('host')
+        if not host:
+            raise Exception("host is required")
+        count = max(1, min(int(params.get('count', 4)), 20))  # clamp 1-20
+        deadline = count * 3 + 5
+        try:
+            result = subprocess.run(
+                ['ping', '-c', str(count), '-W', '2', host],
+                capture_output=True,
+                text=True,
+                timeout=deadline
+            )
+            return {
+                "host": host,
+                "output": result.stdout,
+                "exitCode": result.returncode,
+                "reachable": result.returncode == 0
+            }
+        except subprocess.TimeoutExpired:
+            return {"host": host, "output": "Ping timed out", "exitCode": -1, "reachable": False}
+        except Exception as e:
+            raise Exception(f"Ping failed: {str(e)}")
     
     def handle_logs_read(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Read logs with filtering"""
@@ -1409,7 +1571,82 @@ class CommandHandler:
             
         except Exception as e:
             raise Exception(f"Failed to read logs: {str(e)}")
-    
+
+    def handle_logs_view(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Alias for logs.read — view log file contents"""
+        return self.handle_logs_read(params)
+
+    def handle_logs_tail(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Start tailing a log file; streams lines via WebSocket logs_tail_output events"""
+        import subprocess
+        session_id = params.get('sessionId')
+        source = params.get('source', 'syslog')
+        if not session_id:
+            raise Exception("sessionId is required")
+
+        log_paths = {
+            'syslog':        '/var/log/syslog',
+            'auth':          '/var/log/auth.log',
+            'messages':      '/var/log/messages',
+            'kern':          '/var/log/kern.log',
+            'nginx-error':   '/var/log/nginx/error.log',
+            'nginx-access':  '/var/log/nginx/access.log',
+            'apache-error':  '/var/log/apache2/error.log',
+            'mysql-error':   '/var/log/mysql/error.log',
+        }
+        log_path = params.get('path') or log_paths.get(source)
+        if not log_path:
+            raise Exception(f"Unknown log source '{source}'. Use 'path' param for custom files.")
+        if not os.path.exists(log_path):
+            raise Exception(f"Log file not found: {log_path}")
+        if session_id in self.log_streams:
+            raise Exception(f"Log stream {session_id} already active")
+
+        proc = subprocess.Popen(
+            ['tail', '-f', '-n', str(params.get('lines', 50)), log_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL
+        )
+        self.log_streams[session_id] = proc
+
+        def _stream_log():
+            try:
+                for raw_line in iter(proc.stdout.readline, b''):  # type: ignore[union-attr]
+                    if session_id not in self.log_streams:
+                        break
+                    if self.ws_client:
+                        self.ws_client.send_message({
+                            'type': 'logs_tail_output',
+                            'sessionId': session_id,
+                            'line': raw_line.decode('utf-8', errors='replace').rstrip('\n')
+                        })
+            except Exception:
+                pass
+            finally:
+                self.log_streams.pop(session_id, None)
+
+        threading.Thread(target=_stream_log, daemon=True).start()
+        return {"message": f"Log tail started for {log_path}", "sessionId": session_id}
+
+    def handle_logs_tail_stop(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Stop an active log tail stream"""
+        session_id = params.get('sessionId')
+        if not session_id:
+            raise Exception("sessionId is required")
+        proc = self.log_streams.pop(session_id, None)
+        if proc and hasattr(proc, 'terminate'):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return {"message": f"Log tail {session_id} {'stopped' if proc else 'not found'}"}
+
+    def handle_logs_download(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Return log file content for download (alias for logs.read with higher line limit)"""
+        if 'lines' not in params:
+            params = {**params, 'lines': 10000}
+        return self.handle_logs_read(params)
+
     def handle_file_read(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Read file content"""
         try:
@@ -1419,7 +1656,7 @@ class CommandHandler:
             if not file_path:
                 raise Exception("File path is required")
             
-            whitelist_dirs = ['/var/log', '/etc/nginx', '/etc/apache2', '/home']
+            whitelist_dirs = ['/var/log', '/etc', '/home', '/opt', '/usr/local', '/root', '/tmp', '/var/www']
             
             allowed = False
             for allowed_dir in whitelist_dirs:
@@ -1436,15 +1673,20 @@ class CommandHandler:
             if not os.path.isfile(file_path):
                 raise Exception(f"Not a file: {file_path}")
             
-            with open(file_path, 'r') as f:
+            # Use binary mode to handle potentially non-UTF8 files gracefully
+            with open(file_path, 'rb') as f:
                 if lines_limit:
-                    lines = [f.readline() for _ in range(lines_limit)]
+                    lines = []
+                    for _ in range(lines_limit):
+                        line = f.readline(1024 * 64)
+                        if not line: break
+                        lines.append(line.decode('utf-8', errors='replace'))
                     content = ''.join(lines)
                 else:
-                    content = f.read()
+                    content_bytes = f.read(1024 * 1024)
+                    content = content_bytes.decode('utf-8', errors='replace')
             
-            return {"content": content, "path": file_path}
-            
+            return {"content": content, "path": file_path, "truncated": len(content) >= (1024 * 1024 if not lines_limit else 0)}
         except Exception as e:
             raise Exception(f"Failed to read file: {str(e)}")
     
@@ -1457,29 +1699,45 @@ class CommandHandler:
             if not file_path or content is None:
                 raise Exception("File path and content are required")
             
-            whitelist_dirs = ['/etc/nginx', '/etc/apache2', '/home']
+            whitelist_dirs = ['/etc', '/home', '/opt', '/var/www', '/tmp']
             
+            # Resolve symlinks to prevent traversal into disallowed locations
+            try:
+                real_path = os.path.realpath(file_path)
+            except (OSError, ValueError):
+                raise Exception(f"Invalid path: {file_path}")
+
             allowed = False
             for allowed_dir in whitelist_dirs:
-                if file_path.startswith(allowed_dir):
+                real_dir = os.path.realpath(allowed_dir)
+                if real_path == real_dir or real_path.startswith(real_dir + os.sep):
                     allowed = True
                     break
-            
+
             if not allowed:
                 raise Exception(f"Write access denied: {file_path}")
-            
-            dir_path = os.path.dirname(file_path)
+
+            _MAX_WRITE_BYTES = 10 * 1024 * 1024  # 10 MB hard limit
+            encoded = content.encode('utf-8')
+            if len(encoded) > _MAX_WRITE_BYTES:
+                raise Exception(f"Content too large ({len(encoded) // 1024} KB); max 10 MB per write")
+
+            dir_path = os.path.dirname(real_path)
             if not os.path.exists(dir_path):
                 os.makedirs(dir_path)
-            
+
             with open(file_path, 'w') as f:
                 f.write(content)
-            
-            return {"success": True, "path": file_path, "size": len(content)}
+
+            return {"success": True, "path": file_path, "size": len(encoded)}
             
         except Exception as e:
             raise Exception(f"Failed to write file: {str(e)}")
     
+    def handle_file_view(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Alias for file.read — view file contents"""
+        return self.handle_file_read(params)
+
     def handle_file_stat(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Get file metadata"""
         try:
@@ -1506,23 +1764,57 @@ class CommandHandler:
         except Exception as e:
             raise Exception(f"Failed to get file stat: {str(e)}")
     
+    def handle_file_delete(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Delete a file or directory"""
+        try:
+            file_path = params.get('path')
+            if not file_path:
+                raise Exception("File path is required")
+                
+            whitelist_dirs = ['/var/log', '/etc', '/home', '/opt', '/usr/local', '/root', '/tmp', '/var/www']
+            try:
+                real_path = os.path.realpath(file_path)
+            except (OSError, ValueError):
+                raise Exception(f"Invalid path: {file_path}")
+            normalized_whitelist = [os.path.realpath(d) for d in whitelist_dirs]
+            allowed = any(
+                real_path == d or real_path.startswith(d + os.sep)
+                for d in normalized_whitelist
+            )
+            if not allowed:
+                raise Exception(f"Access denied: {file_path}")
+
+            if not os.path.exists(real_path):
+                raise Exception(f"File not found: {file_path}")
+
+            if os.path.isdir(real_path):
+                import shutil
+                shutil.rmtree(real_path)
+            else:
+                os.remove(real_path)
+                
+            return {"success": True, "message": f"Deleted {file_path}"}
+        except Exception as e:
+            raise Exception(f"Failed to delete: {str(e)}")
+
     def handle_file_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """List directory contents"""
         try:
             dir_path = params.get('path', '/home')
             show_hidden = params.get('showHidden', False)
             
-            whitelist_dirs = ['/var/log', '/etc/nginx', '/etc/apache2', '/home', '/opt', '/usr/local']
+            whitelist_dirs = ['/var/log', '/etc', '/home', '/opt', '/usr/local', '/root', '/tmp', '/var/www']
             
             try:
                 real_path = os.path.realpath(dir_path)
             except (OSError, ValueError):
                 raise Exception(f"Invalid path: {dir_path}")
             
+            # Normalize paths for comparison
+            normalized_whitelist = [os.path.realpath(d) for d in whitelist_dirs]
             allowed = any(
-                real_path == os.path.realpath(allowed_dir) or 
-                real_path.startswith(os.path.realpath(allowed_dir) + os.sep)
-                for allowed_dir in whitelist_dirs
+                real_path == d or real_path.startswith(d + os.sep)
+                for d in normalized_whitelist
             )
             
             if not allowed:
@@ -1614,9 +1906,10 @@ class CommandHandler:
                                     "status": "success",
                                     "filesCount": len(files)
                                 })
-                        except:
+                        except Exception as _e:
+                            logger.debug(f"[BACKUP] Skipping {path}: {_e}")
                             continue
-            
+
             try:
                 result = subprocess.run(['which', 'restic'], capture_output=True, timeout=5)
                 if result.returncode == 0:
@@ -1633,14 +1926,19 @@ class CommandHandler:
                                 "status": "success",
                                 "filesCount": len(snapshots)
                             })
-            except:
-                pass
+            except Exception as _e:
+                logger.debug(f"[BACKUP] Restic check failed: {_e}")
             
             return {"backups": backups}
             
         except Exception as e:
             raise Exception(f"Failed to check backup status: {str(e)}")
     
+    def handle_backup_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """List backups — extended alias for backup.status"""
+        result = self.handle_backup_status(params)
+        return {**result, "count": len(result.get("backups", []))}
+
     def handle_agent_get_version(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Get current agent version"""
         return {
@@ -1723,12 +2021,30 @@ class CommandHandler:
             # Get command context for WebSocket response (passed via params by main handler)
             command_id = params.get('_command_id')
             
+            # Background update process with protection
             def delayed_update():
-                time.sleep(1)
-                # Pass command_id and ws_client to auto_update for proper WebSocket notification
-                auto_update(config, new_version, checksum, 
-                           ws_client=self.ws_client, 
-                           command_id=command_id)
+                try:
+                    # Give time for WebSocket result to be sent
+                    time.sleep(2)
+
+                    logger.info(f"[UPDATE] Force update initiated to version {new_version}")
+
+                    update_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "update.sh")
+                    if os.path.exists(update_script):
+                        import subprocess
+                        result = subprocess.run(['bash', update_script], timeout=300)
+                        if result.returncode == 0:
+                            # update.sh handled the full update (including restart)
+                            logger.info("[UPDATE] update.sh completed successfully")
+                            return
+                        logger.warning(f"[UPDATE] update.sh exited with code {result.returncode}, falling back to auto_update")
+                except Exception as e:
+                    logger.error(f"[UPDATE] Force update failed: {e}")
+
+                # update.sh absent or failed — use built-in updater
+                auto_update(config, new_version, checksum,
+                            ws_client=self.ws_client,
+                            command_id=command_id)
             
             thread = threading.Thread(target=delayed_update, daemon=True)
             thread.start()
@@ -1771,15 +2087,15 @@ class CommandHandler:
             if not command:
                 raise Exception("Command is required")
             
-            safe_commands = ['ls', 'pwd', 'whoami', 'date', 'uptime', 'df', 'free', 'top', 'ps', 'netstat', 'ss', 'cat', 'grep', 'tail', 'head']
+            safe_commands = ['ls', 'pwd', 'whoami', 'date', 'uptime', 'df', 'free', 'top', 'ps', 'netstat', 'ss', 'cat', 'grep', 'tail', 'head', 'docker', 'systemctl', 'service']
             
-            first_word = command.split()[0] if command.split() else ""
+            cmd_args = shlex.split(command)
+            first_word = cmd_args[0] if cmd_args else ""
             if first_word not in safe_commands:
                 raise Exception(f"Command not allowed: {first_word}")
             
             result = subprocess.run(
-                command,
-                shell=True,
+                cmd_args,
                 capture_output=True,
                 text=True,
                 timeout=cmd_timeout
@@ -1837,12 +2153,27 @@ class CommandHandler:
                         if r:
                             data = os.read(master, 1024)
                             if data and self.ws_client:
-                                self.ws_client.send(json.dumps({
+                                self.ws_client.send_message({
                                     'type': 'terminal_output',
                                     'sessionId': session_id,
                                     'data': data.decode('utf-8', errors='replace')
-                                }))
+                                })
                     except (OSError, ValueError):
+                        # Shell exited on its own — clean up the session entry
+                        session = self.terminal_sessions.pop(session_id, None)
+                        if session:
+                            try:
+                                os.close(session['master'])
+                            except OSError:
+                                pass
+                        if self.ws_client:
+                            try:
+                                self.ws_client.send_message({
+                                    'type': 'terminal_exit',
+                                    'sessionId': session_id
+                                })
+                            except Exception:
+                                pass
                         break
             
             thread = threading.Thread(target=read_output, daemon=True)
@@ -2162,6 +2493,7 @@ def load_config() -> Dict[str, Any]:
                 "server_url": server_url,
                 "api_key": config["api_key"],
                 "interval": interval,
+                "update_check_interval": config.get("update_check_interval", 6),
                 "auto_update": config.get("auto_update", False),
                 "enabled_metrics": config.get("enabled_metrics", ["cpu", "ram", "disk", "network", "system", "docker"]),
                 "monitor_processes": config.get("monitor_processes", []),
@@ -2831,14 +3163,19 @@ class MetricsQueue:
             return []
     
     def _write_queue(self, file_handle: Any, queue_data: List[Dict[str, Any]]) -> None:
-        """Write queue to file handle"""
+        """Write queue atomically via temp file to prevent corruption on crash.
+        file_handle is kept for API compatibility (lock is held by caller)."""
+        tmp_path = self.queue_path + ".tmp"
         try:
-            file_handle.seek(0)
-            file_handle.truncate()
-            json.dump(queue_data, file_handle, indent=2)
-            file_handle.flush()
+            with open(tmp_path, 'w') as tmp_f:
+                json.dump(queue_data, tmp_f)
+            os.replace(tmp_path, self.queue_path)
         except Exception as e:
             print(f"[QUEUE] Error writing queue: {e}")
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     
     def add(self, metrics_payload: Dict[str, Any]) -> None:
         """Add metrics to queue with FIFO limit"""
@@ -2922,40 +3259,48 @@ class MetricsQueue:
 # Network tracking
 last_network_stats = None
 last_network_time = None
+_network_lock = threading.Lock()
 
 
 def get_network_speed() -> Tuple[int, int]:
     """Calculate network speed in bytes/second"""
     global last_network_stats, last_network_time
     
-    current_stats = psutil.net_io_counters()
-    current_time = time.time()
-    
-    if last_network_stats is None or last_network_time is None:
+    with _network_lock:
+        current_stats = psutil.net_io_counters()
+        current_time = time.time()
+        
+        if last_network_stats is None or last_network_time is None:
+            last_network_stats = current_stats
+            last_network_time = current_time
+            return 0, 0
+        
+        time_diff = current_time - last_network_time
+        if time_diff == 0:
+            return 0, 0
+        
+        rx_bytes_diff = current_stats.bytes_recv - last_network_stats.bytes_recv
+        tx_bytes_diff = current_stats.bytes_sent - last_network_stats.bytes_sent
+
+        if rx_bytes_diff < 0 or tx_bytes_diff < 0:
+            # Counter reset (reboot). Reset baseline to avoid negative/overflow spikes.
+            last_network_stats = current_stats
+            last_network_time = current_time
+            return 0, 0
+
+        rx_speed = rx_bytes_diff / time_diff
+        tx_speed = tx_bytes_diff / time_diff
+        
         last_network_stats = current_stats
         last_network_time = current_time
-        return 0, 0
-    
-    time_diff = current_time - last_network_time
-    if time_diff == 0:
-        return 0, 0
-    
-    rx_bytes_diff = current_stats.bytes_recv - last_network_stats.bytes_recv
-    tx_bytes_diff = current_stats.bytes_sent - last_network_stats.bytes_sent
-    
-    rx_speed = rx_bytes_diff / time_diff
-    tx_speed = tx_bytes_diff / time_diff
-    
-    last_network_stats = current_stats
-    last_network_time = current_time
-    
-    return int(rx_speed), int(tx_speed)
+        
+        return int(rx_speed), int(tx_speed)
 
 
 def get_cpu_metrics() -> Optional[Dict[str, Any]]:
     """Collect CPU metrics"""
     try:
-        cpu_usage = round(psutil.cpu_percent(interval=1), 2)
+        cpu_usage = round(psutil.cpu_percent(interval=None), 2)
         cpu_cores = psutil.cpu_count()
         
         try:
@@ -2987,15 +3332,20 @@ def get_memory_metrics() -> Optional[Dict[str, Any]]:
 
 
 def get_disk_metrics() -> Optional[Dict[str, Any]]:
-    """Collect disk metrics"""
+    """Collect disk metrics with timeout protection"""
+    import concurrent.futures
     try:
-        disk = psutil.disk_usage('/')
+        # Use ThreadPoolExecutor to prevent hanging on stuck NFS/mounts
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(psutil.disk_usage, '/')
+            disk = future.result(timeout=5)
+            
         return {
             "diskTotal": disk.total,
             "diskUsed": disk.used
         }
     except Exception as e:
-        print(f"Error collecting disk metrics: {e}")
+        logger.warning(f"Disk metrics collection timed out or failed: {e}")
         return None
 
 
@@ -3026,6 +3376,7 @@ def get_system_metrics() -> Optional[Dict[str, Any]]:
 
 def get_docker_metrics() -> Optional[Dict[str, Any]]:
     """Collect Docker container metrics"""
+    import concurrent.futures
     try:
         client = _get_docker_client()
         containers = client.containers.list(all=True)
@@ -3037,39 +3388,45 @@ def get_docker_metrics() -> Optional[Dict[str, Any]]:
         
         total_cpu = 0
         total_ram = 0
-        
-        # Collect CPU/RAM for running containers
-        for container in running_containers:
-            try:
-                stats_method = getattr(container, 'stats', None)
-                if not stats_method or not callable(stats_method):
+
+        def _fetch_container_stats(container: Any) -> Optional[Dict[str, Any]]:
+            stats_method = getattr(container, 'stats', None)
+            if not stats_method or not callable(stats_method):
+                return None
+            return stats_method(stream=False)
+
+        # Collect CPU/RAM for running containers with per-container timeout
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+            future_to_container = {
+                executor.submit(_fetch_container_stats, c): c
+                for c in running_containers
+            }
+            for future in concurrent.futures.as_completed(future_to_container, timeout=15):
+                try:
+                    stats = future.result(timeout=8)
+                    if not stats:
+                        continue
+
+                    # CPU calculation with safe error handling
+                    try:
+                        cpu_usage = stats.get('cpu_stats', {}).get('cpu_usage', {})
+                        precpu_usage = stats.get('precpu_stats', {}).get('cpu_usage', {})
+                        cpu_delta = cpu_usage.get('total_usage', 0) - precpu_usage.get('total_usage', 0)
+                        system_delta = stats.get('cpu_stats', {}).get('system_cpu_usage', 0) - \
+                                       stats.get('precpu_stats', {}).get('system_cpu_usage', 0)
+                        cpu_count = stats.get('cpu_stats', {}).get('online_cpus', 1)
+                        if system_delta > 0 and cpu_count > 0:
+                            total_cpu += (cpu_delta / system_delta) * cpu_count * 100
+                    except (KeyError, TypeError, ZeroDivisionError):
+                        pass
+
+                    # RAM usage
+                    try:
+                        total_ram += stats.get('memory_stats', {}).get('usage', 0)
+                    except (KeyError, TypeError):
+                        pass
+                except Exception:
                     continue
-                stats = stats_method(stream=False)
-                
-                # CPU calculation with safe error handling
-                try:
-                    cpu_usage = stats.get('cpu_stats', {}).get('cpu_usage', {})
-                    precpu_usage = stats.get('precpu_stats', {}).get('cpu_usage', {})
-                    
-                    cpu_delta = cpu_usage.get('total_usage', 0) - precpu_usage.get('total_usage', 0)
-                    system_delta = stats.get('cpu_stats', {}).get('system_cpu_usage', 0) - \
-                                  stats.get('precpu_stats', {}).get('system_cpu_usage', 0)
-                    cpu_count = stats.get('cpu_stats', {}).get('online_cpus', 1)
-                    
-                    if system_delta > 0 and cpu_count > 0:
-                        cpu_percent = (cpu_delta / system_delta) * cpu_count * 100
-                        total_cpu += cpu_percent
-                except (KeyError, TypeError, ZeroDivisionError):
-                    pass
-                
-                # RAM usage
-                try:
-                    ram_usage = stats.get('memory_stats', {}).get('usage', 0)
-                    total_ram += ram_usage
-                except (KeyError, TypeError):
-                    pass
-            except Exception as e:
-                continue
         
         return {
             "dockerContainersTotal": total,
@@ -3160,25 +3517,35 @@ def collect_process_metrics(process_names: List[str]) -> Optional[List[Dict[str,
     process_metrics = {name: {"cpu": 0, "ram": 0, "status": "stopped", "pids": [], "count": 0} for name in process_names}
     
     try:
+        # Phase 1: prime cpu_percent counters without blocking
+        matched_procs: List[Any] = []
         for proc in psutil.process_iter(['name', 'memory_info', 'status', 'pid']):
             try:
-                proc_name_info = proc.info.get('name')
-                if not proc_name_info:
-                    continue
-                
+                proc_name_info = proc.info.get('name') or ''
                 for target_name in process_names:
                     if target_name.lower() in proc_name_info.lower():
-                        cpu_percent = proc.cpu_percent(interval=0.1)
-                        
-                        mem_info = proc.info.get('memory_info')
-                        ram_bytes = mem_info.rss if mem_info else 0
-                        
-                        process_metrics[target_name]["cpu"] += cpu_percent
-                        process_metrics[target_name]["ram"] += ram_bytes
-                        process_metrics[target_name]["status"] = "running"
-                        process_metrics[target_name]["pids"].append(proc.info['pid'])
-                        process_metrics[target_name]["count"] += 1
-                        
+                        proc.cpu_percent()  # initialise — returns 0 first call
+                        matched_procs.append((proc, target_name))
+                        break
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        # Brief sleep so the kernel accumulates CPU time for all matched processes
+        if matched_procs:
+            time.sleep(0.2)
+
+        # Phase 2: collect actual CPU values (one syscall each, no blocking interval)
+        for proc, target_name in matched_procs:
+            try:
+                cpu_percent = proc.cpu_percent()
+                mem_info = proc.info.get('memory_info')
+                ram_bytes = mem_info.rss if mem_info else 0
+
+                process_metrics[target_name]["cpu"] += cpu_percent
+                process_metrics[target_name]["ram"] += ram_bytes
+                process_metrics[target_name]["status"] = "running"
+                process_metrics[target_name]["pids"].append(proc.info['pid'])
+                process_metrics[target_name]["count"] += 1
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
         
@@ -3331,41 +3698,51 @@ def collect_metrics(config: Optional[Dict[str, Any]] = None) -> Optional[Dict[st
     """Collect system metrics with graceful degradation"""
     metrics = {}
     
+    _collection_errors: List[str] = []
+
     # Collect CPU metrics
     cpu = get_cpu_metrics()
     if cpu:
         metrics.update(cpu)
-    
+    else:
+        _collection_errors.append("cpu")
+
     # Collect memory metrics
     memory = get_memory_metrics()
     if memory:
         metrics.update(memory)
-    
+    else:
+        _collection_errors.append("memory")
+
     # Collect disk metrics
     disk = get_disk_metrics()
     if disk:
         metrics.update(disk)
-    
+    else:
+        _collection_errors.append("disk")
+
     # Collect disk I/O metrics
     disk_io = get_disk_io_metrics()
     if disk_io:
         metrics.update(disk_io)
-    
+
     # Collect network metrics
     network = get_network_metrics()
     if network:
         metrics.update(network)
-    
+
     # Collect system metrics
     system = get_system_metrics()
     if system:
         metrics.update(system)
-    
+    else:
+        _collection_errors.append("system")
+
     # Collect Docker metrics
     docker = get_docker_metrics()
     if docker:
         metrics.update(docker)
-    
+
     # Collect CPU temperature (optional, may not be supported on all systems)
     cpu_temp = get_cpu_temperature()
     if cpu_temp:
@@ -3418,10 +3795,13 @@ def collect_metrics(config: Optional[Dict[str, Any]] = None) -> Optional[Dict[st
     
     if process_metrics:
         result["processMetrics"] = process_metrics
-    
+
     if all_processes:
         result["allProcesses"] = all_processes
-    
+
+    if _collection_errors:
+        result["collectionErrors"] = _collection_errors
+
     return result
 
 
@@ -3451,9 +3831,8 @@ def send_metrics(metrics: Dict[str, Any], config: Dict[str, Any], queue: Any) ->
                 queued_metrics = queue.get_all()
                 if queued_metrics:
                     print(f"[QUEUE] Replaying {len(queued_metrics)} queued metrics...")
-                    
-                    replay_success = True
-                    for i, entry in enumerate(queued_metrics):
+                    sent_count = 0
+                    for entry in queued_metrics:
                         try:
                             replay_response = requests.post(
                                 config["server_url"],
@@ -3462,19 +3841,21 @@ def send_metrics(metrics: Dict[str, Any], config: Dict[str, Any], queue: Any) ->
                                 timeout=10,
                                 verify=False
                             )
-                            
-                            if replay_response.status_code != 201:
-                                replay_success = False
+                            if replay_response.status_code == 201:
+                                sent_count += 1
+                            else:
                                 break
-                                
-                        except Exception as e:
-                            print(f"[QUEUE] Failed to replay queued metrics, keeping in queue")
-                            replay_success = False
+                        except Exception:
                             break
-                    
-                    if replay_success:
-                        print(f"[QUEUE] Successfully replayed {len(queued_metrics)} metrics, clearing queue")
+
+                    if sent_count == len(queued_metrics):
                         queue.clear()
+                        print(f"[QUEUE] Replayed all {sent_count} queued metrics, queue cleared")
+                    elif sent_count > 0:
+                        queue.clear()
+                        for entry in queued_metrics[sent_count:]:
+                            queue.add(entry["metrics"])
+                        print(f"[QUEUE] Partially replayed {sent_count}/{len(queued_metrics)} metrics, {len(queued_metrics) - sent_count} kept")
                     else:
                         print(f"[QUEUE] Failed to replay queued metrics, keeping in queue")
                 
@@ -3494,7 +3875,8 @@ def send_metrics(metrics: Dict[str, Any], config: Dict[str, Any], queue: Any) ->
                     continue
                 else:
                     # Final retry failed - queue metrics
-                    queue.add(metrics)
+                    if queue.size() < 1000:  # Limit queue size to prevent disk fill
+                        queue.add(metrics)
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Server unavailable, queued metrics (queue size: {queue.size()})")
                     return False
                 
@@ -3505,7 +3887,8 @@ def send_metrics(metrics: Dict[str, Any], config: Dict[str, Any], queue: Any) ->
                 time.sleep(delay)
             else:
                 # Final retry failed - queue metrics
-                queue.add(metrics)
+                if queue.size() < 1000:  # Limit queue size to prevent disk fill
+                    queue.add(metrics)
                 print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Server unavailable, queued metrics (queue size: {queue.size()})")
                 return False
     
@@ -3629,9 +4012,20 @@ class WebSocketClient:
     
     def _on_error(self, ws: Any, error: Any) -> None:
         """Handle WebSocket errors"""
-        if not isinstance(error, KeyboardInterrupt):
-            print(f"[WS] Error: {error}")
-    
+        self.connected = False
+        error_str = str(error)
+        
+        # Don't log full error for common connection issues
+        if "Connection to" in error_str and "failed" in error_str:
+            print(f"[WS] Connection failed: {error_str}")
+        else:
+            if not isinstance(error, KeyboardInterrupt):
+                print(f"[WS] Error: {error}")
+                logger.error(f"[WS] WebSocket error: {error}")
+            
+        if self.running:
+            self._schedule_reconnect()
+
     def _on_close(self, ws: Any, close_status_code: Optional[int], close_msg: Optional[str]) -> None:
         """Handle connection close"""
         self.connected = False
@@ -3643,8 +4037,8 @@ class WebSocketClient:
             print(f"[WS] Connection closed gracefully")
     
     def _on_ping(self, ws: Any, message: str) -> None:
-        """Handle ping from server"""
-        pass
+        """Handle ping from server — websocket-client sends the protocol-level pong frame automatically"""
+        self.last_ping_time = time.time()
     
     def _on_pong(self, ws: Any, message: str) -> None:
         """Handle pong from server"""
@@ -3658,12 +4052,27 @@ class WebSocketClient:
         self.failed_connect_count += 1
         
         if self.failed_connect_count >= self.max_failed_connects_before_http:
-            print(f"[WS] Failed to connect {self.failed_connect_count} times, using HTTP fallback")
+            print(f"[WS] Maximum connection attempts reached ({self.failed_connect_count}).")
+            print(f"[WS] Switching to HTTP fallback. Will retry WebSocket in 5 minutes.")
+            logger.warning(f"WebSocket failed after {self.failed_connect_count} attempts. HTTP fallback active.")
+
+            def _retry_ws_later():
+                time.sleep(300)
+                if self.running:
+                    print("[WS] Retrying WebSocket connection after HTTP fallback...")
+                    self.failed_connect_count = 0
+                    self.reconnect_delay = 1
+                    self.connect()
+
+            retry_thread = threading.Thread(target=_retry_ws_later, daemon=True)
+            retry_thread.start()
             return
         
         delay = min(self.reconnect_delay, self.max_reconnect_delay)
-        print(f"[WS] Reconnecting in {delay}s...")
+        print(f"[WS] Reconnecting in {delay}s... (Attempt {self.failed_connect_count}/{self.max_failed_connects_before_http})")
         
+        # Non-blocking wait if possible, but this is a dedicated thread
+        # Important: Don't hold the lock or block main thread here
         time.sleep(delay)
         
         self.reconnect_delay = min(self.reconnect_delay * 2, self.max_reconnect_delay)
@@ -3689,14 +4098,6 @@ class WebSocketClient:
             "type": "metrics",
             "timestamp": datetime.now(UTC).isoformat() + "Z",
             "data": metrics
-        }
-        return self.send_message(message)
-    
-    def send_ping(self) -> bool:
-        """Send heartbeat ping"""
-        message = {
-            "type": "ping",
-            "timestamp": datetime.now(UTC).isoformat() + "Z"
         }
         return self.send_message(message)
     
@@ -3757,89 +4158,81 @@ def main() -> None:
     
     # Initialize metrics queue
     queue = MetricsQueue()
-    
+
+    # Initialize CPU tracking — first call primes the counter, returns 0.0 (discarded)
+    psutil.cpu_percent(interval=None)
+
     # Initialize network tracking
     get_network_speed()
     time.sleep(2)
     
     # Initialize command handler
     command_handler = CommandHandler()
-    
+
+    # Thread pool for executing commands without blocking the WS receive thread.
+    # Long-running commands (docker pull, apt upgrade, systemctl restart) otherwise
+    # freeze message reception and cause ping timeouts that drop the connection.
+    _cmd_executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=8, thread_name_prefix='cmd-worker'
+    )
+
     # Create command callback for WebSocket
     def handle_command_message(message):
-        """Handle command messages from server"""
-        command_id = message.get('commandId', 'unknown')
-        action = message.get('action', '')
-        
-        try:
-            params = message.get('params', {})
-            
-            # Parse action (format: "docker.list_containers")
-            if '.' in action:
-                command_type, command_action = action.split('.', 1)
-            else:
-                error_msg = f"Invalid action format: {action}"
-                print(f"[COMMAND] {error_msg}")
-                logger.error(f"[COMMAND] {error_msg}")
+        """Handle command messages from server — dispatches to thread pool to free WS thread immediately"""
+        # Support both flat and nested message structures
+        if isinstance(message, str):
+            try:
+                message = json.loads(message)
+            except Exception:
+                return
+
+        command_id = message.get('commandId') or message.get('command_id') or 'unknown'
+        action = message.get('action') or message.get('command') or ''
+        command_type_hint = message.get('commandType', '')
+
+        def _run():
+            try:
+                params = message.get('params', {})
+
+                # Parse action (format: "docker.list_containers" or just "file_list")
+                if '.' in action:
+                    command_type, command_action = action.split('.', 1)
+                elif '_' in action:
+                    # Handle cases like "file_list" -> command_type="file", action="list"
+                    parts = action.split('_', 1)
+                    command_type = parts[0]
+                    command_action = parts[1]
+                elif command_type_hint:
+                    # Panel sent commandType separately (e.g. terminal: action="start", commandType="terminal")
+                    command_type = command_type_hint
+                    command_action = action
+                else:
+                    command_type = "general"
+                    command_action = action
+
+                print(f"[COMMAND] Executing: {command_type}.{command_action}")
+                logger.info(f"[COMMAND] Executing {command_type}.{command_action}")
+
+                # Execute the command
+                result = command_handler.execute_command(command_type, command_action, params)
+
                 if ws_client.is_connected():
-                    ws_client.send_message({
+                    response = {
                         "type": "command_result",
                         "commandId": command_id,
                         "action": action,
-                        "success": False,
-                        "error": error_msg,
+                        "success": result.get("success", False),
+                        "data": result.get("data"),
+                        "result": result.get("data"),  # Compatibility
+                        "error": result.get("error"),
+                        "status": "success" if result.get("success") else "error",
                         "timestamp": datetime.now(UTC).isoformat() + "Z"
-                    })
-                return
-            
-            print(f"[COMMAND] Executing: {command_type}.{command_action}")
-            logger.info(f"[COMMAND] Executing {command_type}.{command_action} with params: {list(params.keys())}")
-            
-            # For force_update command, inject command_id into params for WebSocket response
-            if action == "agent.force_update":
-                params['_command_id'] = command_id
-            
-            # Execute the command
-            result = command_handler.execute_command(command_type, command_action, params)
-            
-            # Log result status
-            if result.get("success"):
-                logger.info(f"[COMMAND] {command_type}.{command_action} completed successfully")
-            else:
-                logger.warning(f"[COMMAND] {command_type}.{command_action} failed: {result.get('error')}")
-            
-            # Send result back via WebSocket
-            # IMPORTANT: Include 'action' in the response so server can identify the command
-            # even if pendingCommands has been cleared (e.g., due to timeout or race condition)
-            if ws_client.is_connected():
-                response = {
-                    "type": "command_result",
-                    "commandId": command_id,
-                    "action": action,
-                    "success": result.get("success", False),
-                    "data": result.get("data"),
-                    "error": result.get("error"),
-                    "timestamp": datetime.now(UTC).isoformat() + "Z"
-                }
-                ws_client.send_message(response)
-                print(f"[COMMAND] Result sent for {command_id[:8]}...")
-            else:
-                print(f"[COMMAND] Warning: WebSocket not connected, cannot send result for {command_id[:8]}...")
-                logger.warning(f"[COMMAND] WebSocket disconnected, result not sent for {command_id}")
-            
-        except Exception as e:
-            error_msg = f"Error handling command {action}: {str(e)}"
-            print(f"[COMMAND] {error_msg}")
-            logger.error(f"[COMMAND] {error_msg}", exc_info=True)
-            
-            if ws_client.is_connected():
-                ws_client.send_message({
-                    "type": "command_result",
-                    "commandId": command_id,
-                    "success": False,
-                    "error": str(e),
-                    "timestamp": datetime.now(UTC).isoformat() + "Z"
-                })
+                    }
+                    ws_client.send_message(response)
+            except Exception as e:
+                logger.error(f"Error handling command: {e}")
+
+        _cmd_executor.submit(_run)
     
     # Initialize WebSocket client
     ws_client = WebSocketClient(
@@ -3862,7 +4255,7 @@ def main() -> None:
     # Start auto-update check (runs periodically in background)
     update_interval = config.get('update_check_interval', 6)
     print(f"[UPDATE] Starting auto-update scheduler (checks every {update_interval} hours)")
-    update_timer = threading.Timer(0, schedule_update_check, args=[config, update_interval])
+    update_timer = threading.Timer(60, schedule_update_check, args=[config, update_interval])
     update_timer.daemon = True
     update_timer.start()
     
@@ -3885,7 +4278,10 @@ def main() -> None:
                     if ws_client.should_use_http_fallback():
                         success = send_metrics(metrics, config, queue)
                     else:
-                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Waiting for WebSocket connection...")
+                        # Queue metrics while waiting for WS — prevents silent loss
+                        if queue.size() < 1000:
+                            queue.add(metrics)
+                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Waiting for WebSocket, metrics queued (queue: {queue.size()})")
                 
                 if success:
                     extra_info = ""

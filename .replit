@@ -115,3 +115,6 @@ PANEL_HOST = "95.215.56.168"
 PANEL_USER = "root"
 AGENT_HOST = "144.31.18.246"
 AGENT_USER = "root"
+
+[agent]
+expertMode = true
