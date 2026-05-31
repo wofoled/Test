@@ -56,10 +56,15 @@ export class ReminderService {
         await this.sendTelegramNotification(reminder);
       }
 
-      if (reminder.repeat !== 'none') {
-        const nextTriggerDate = this.calculateNextTrigger(reminder.triggerDate, reminder.repeat);
-        await storage.updateReminder(reminder.id, { triggerDate: nextTriggerDate });
-        console.log(`[ReminderService] Scheduled next reminder for: ${nextTriggerDate.toISOString()}`);
+      if (reminder.repeat && reminder.repeat !== 'none') {
+        try {
+          const nextTriggerDate = this.calculateNextTrigger(reminder.triggerDate, reminder.repeat);
+          await storage.updateReminder(reminder.id, { triggerDate: nextTriggerDate });
+          console.log(`[ReminderService] Scheduled next reminder for: ${nextTriggerDate.toISOString()}`);
+        } catch (calcError) {
+          console.error(`[ReminderService] Unknown repeat pattern "${reminder.repeat}" for reminder ${reminder.id}, disabling:`, calcError);
+          await storage.updateReminder(reminder.id, { enabled: false });
+        }
       } else {
         await storage.updateReminder(reminder.id, { enabled: false });
         console.log(`[ReminderService] Disabled one-time reminder: ${reminder.title}`);

@@ -11,7 +11,11 @@ function getEncryptionKey(): Buffer {
     throw new Error("ENCRYPTION_KEY environment variable is not set");
   }
   
-  return crypto.scryptSync(key, "salt", 32);
+  const kdfSalt = Buffer.from(
+    process.env.KEY_DERIVATION_SALT || 'monitoring-panel-kdf-v1',
+    'utf8'
+  );
+  return crypto.scryptSync(key, kdfSalt, 32);
 }
 
 export function encryptPassword(password: string): string {

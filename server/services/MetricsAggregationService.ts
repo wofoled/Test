@@ -22,11 +22,15 @@ export class MetricsAggregationService {
 
   async aggregateHourly(serverId: string, hourStart: Date): Promise<void> {
     const hourEnd = new Date(hourStart.getTime() + 60 * 60 * 1000);
-    
+
+    const existing = await this.storage.getAggregatedMetrics(serverId, "hourly", hourStart, hourEnd);
+    if (existing.length > 0) {
+      return;
+    }
+
     const rawMetrics = await this.storage.getMetricsByDateRange(serverId, hourStart, hourEnd);
     
     if (rawMetrics.length === 0) {
-      console.log(`No metrics found for server ${serverId} in hour ${hourStart.toISOString()}`);
       return;
     }
 
@@ -63,11 +67,15 @@ export class MetricsAggregationService {
 
   async aggregateDaily(serverId: string, dayStart: Date): Promise<void> {
     const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
-    
+
+    const existingDaily = await this.storage.getAggregatedMetrics(serverId, "daily", dayStart, dayEnd);
+    if (existingDaily.length > 0) {
+      return;
+    }
+
     const hourlyAggregates = await this.storage.getAggregatedMetrics(serverId, "hourly", dayStart, dayEnd);
     
     if (hourlyAggregates.length === 0) {
-      console.log(`No hourly aggregates found for server ${serverId} on day ${dayStart.toISOString()}`);
       return;
     }
 
@@ -117,26 +125,38 @@ export class MetricsAggregationService {
     const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
 
+    const CONCURRENCY = 5;
+
+    const hourSlots: Date[] = [];
     for (let hour = new Date(thirtyDaysAgo); hour < oneDayAgo; hour = new Date(hour.getTime() + 60 * 60 * 1000)) {
       const hourStart = new Date(hour);
       hourStart.setMinutes(0, 0, 0);
-      
-      try {
-        await this.aggregateHourly(serverId, hourStart);
-      } catch (error) {
-        console.error(`Error aggregating hourly metrics for server ${serverId} at ${hourStart.toISOString()}:`, error);
-      }
+      hourSlots.push(hourStart);
     }
 
+    for (let i = 0; i < hourSlots.length; i += CONCURRENCY) {
+      const batch = hourSlots.slice(i, i + CONCURRENCY);
+      await Promise.all(batch.map(hourStart =>
+        this.aggregateHourly(serverId, hourStart).catch(error =>
+          console.error(`Error aggregating hourly metrics for server ${serverId} at ${hourStart.toISOString()}:`, error)
+        )
+      ));
+    }
+
+    const daySlots: Date[] = [];
     for (let day = new Date(thirtyDaysAgo); day < oneDayAgo; day = new Date(day.getTime() + 24 * 60 * 60 * 1000)) {
       const dayStart = new Date(day);
       dayStart.setHours(0, 0, 0, 0);
-      
-      try {
-        await this.aggregateDaily(serverId, dayStart);
-      } catch (error) {
-        console.error(`Error aggregating daily metrics for server ${serverId} on ${dayStart.toISOString()}:`, error);
-      }
+      daySlots.push(dayStart);
+    }
+
+    for (let i = 0; i < daySlots.length; i += CONCURRENCY) {
+      const batch = daySlots.slice(i, i + CONCURRENCY);
+      await Promise.all(batch.map(dayStart =>
+        this.aggregateDaily(serverId, dayStart).catch(error =>
+          console.error(`Error aggregating daily metrics for server ${serverId} on ${dayStart.toISOString()}:`, error)
+        )
+      ));
     }
   }
 

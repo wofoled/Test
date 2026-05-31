@@ -24,14 +24,9 @@ deploymentTarget = "autoscale"
 build = ["npm", "run", "build"]
 run = ["npm", "run", "start"]
 
-# Порты
 [[ports]]
 localPort = 5000
 externalPort = 80
-
-[[ports]]
-localPort = 33405
-externalPort = 8099
 
 [[ports]]
 localPort = 34219
@@ -93,20 +88,29 @@ externalPort = 5173
 PORT = "5000"
 
 [workflows]
-runButton = "Start"
+runButton = "Project"
 
 [[workflows.workflow]]
 name = "Start"
 mode = "parallel"
-author = 48772276
+author = "agent"
 
 [[workflows.workflow.tasks]]
 task = "shell.exec"
 args = "npm run dev"
+waitForPort = 5000
+
+[workflows.workflow.metadata]
+outputType = "webview"
+
+[[workflows.workflow]]
+name = "Project"
+mode = "parallel"
+author = "agent"
 
 [[workflows.workflow.tasks]]
-task = "shell.exec"
-args = "python3 monitoring_agent.py"
+task = "workflow.run"
+args = "Start"
 
 [userenv]
 

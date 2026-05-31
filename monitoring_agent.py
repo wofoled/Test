@@ -56,6 +56,7 @@ import urllib3
 import concurrent.futures
 import shlex
 import re
+import hashlib
 from logging.handlers import RotatingFileHandler
 from datetime import datetime, UTC
 from dotenv import load_dotenv
@@ -63,6 +64,13 @@ from typing import TypedDict, Optional, Dict, Any, List, Union, Tuple
 import websocket  # type: ignore[import-untyped]
 from websocket import WebSocketApp  # type: ignore[import-untyped]
 from urllib.parse import urlparse
+
+
+def _get_base_url(server_url: str) -> str:
+    """Extract base URL (scheme + netloc) from server_url using urlparse."""
+    parsed = urlparse(server_url)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
 
 # Double disable SSL warnings after imports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -705,6 +713,34 @@ class CommandHandler:
         except Exception as e:
             raise Exception(f"Failed to get service logs: {str(e)}")
     
+    def _cron_job_hash(self, schedule: str, command: str) -> str:
+        """Generate a stable 8-char hex ID from cron job schedule+command."""
+        return hashlib.md5(f"{schedule} {command}".encode()).hexdigest()[:8]
+
+    def _find_cron_job_index(self, lines: List[str], job_id: str) -> int:
+        """Find the 0-based cron job index matching job_id.
+
+        Supports both hash-based IDs (cron-<8hex>) and legacy index IDs (cron-N).
+        Returns -1 if not found.
+        """
+        hash_part = job_id.replace('cron-', '')
+        job_count = 0
+
+        # Try hash-based lookup first
+        for line in lines:
+            is_cron_job, _, schedule, command = self._parse_cron_line(line)
+            if is_cron_job and schedule and command:
+                if self._cron_job_hash(schedule, command) == hash_part:
+                    return job_count
+                job_count += 1
+
+        # Fall back to legacy index-based lookup
+        try:
+            idx = int(hash_part)
+            return idx if 0 <= idx < job_count else -1
+        except ValueError:
+            return -1
+
     def handle_cron_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """List cron jobs"""
         try:
@@ -717,19 +753,17 @@ class CommandHandler:
             
             jobs = []
             if result.returncode == 0:
-                job_count = 0
                 for line in result.stdout.strip().split('\n'):
                     is_cron_job, is_disabled, schedule, command = self._parse_cron_line(line)
                     
                     if is_cron_job and schedule and command:
                         jobs.append({
-                            "id": f"cron-{job_count}",
+                            "id": "cron-" + self._cron_job_hash(schedule, command),
                             "schedule": schedule,
                             "command": command,
                             "enabled": not is_disabled,
                             "human": self._parse_cron_schedule(schedule)
                         })
-                        job_count += 1
             
             return {"jobs": jobs}
         except Exception as e:
@@ -854,8 +888,10 @@ class CommandHandler:
                 raise Exception("No crontab found")
             
             lines = result.stdout.strip().split('\n')
-            idx = int(job_id.replace('cron-', ''))
-            
+            idx = self._find_cron_job_index(lines, job_id)
+            if idx < 0:
+                raise Exception("Cron job not found")
+
             job_count = 0
             new_lines = []
             found = False
@@ -907,8 +943,10 @@ class CommandHandler:
                 raise Exception("No crontab found")
             
             lines = result.stdout.strip().split('\n')
-            idx = int(job_id.replace('cron-', ''))
-            
+            idx = self._find_cron_job_index(lines, job_id)
+            if idx < 0:
+                raise Exception("Cron job not found")
+
             job_count = 0
             new_lines = []
             found = False
@@ -952,8 +990,10 @@ class CommandHandler:
                 raise Exception("No crontab found")
             
             lines = result.stdout.strip().split('\n')
-            idx = int(job_id.replace('cron-', ''))
-            
+            idx = self._find_cron_job_index(lines, job_id)
+            if idx < 0:
+                raise Exception("Cron job not found")
+
             job_count = 0
             new_lines = []
             found = False
@@ -994,8 +1034,10 @@ class CommandHandler:
                 raise Exception("No crontab found")
             
             lines = result.stdout.strip().split('\n')
-            idx = int(job_id.replace('cron-', ''))
-            
+            idx = self._find_cron_job_index(lines, job_id)
+            if idx < 0:
+                raise Exception("Cron job not found")
+
             job_count = 0
             new_lines = []
             found = False
@@ -1038,8 +1080,10 @@ class CommandHandler:
                 raise Exception("No crontab found")
             
             lines = result.stdout.strip().split('\n')
-            idx = int(job_id.replace('cron-', ''))
-            
+            idx = self._find_cron_job_index(lines, job_id)
+            if idx < 0:
+                raise Exception("Cron job not found")
+
             job_count = 0
             target_command = None
             for line in lines:
@@ -2475,7 +2519,7 @@ def load_config() -> Dict[str, Any]:
                 print(f"[CONFIG] Using hub_url: {hub_url}")
                 print(f"[CONFIG] Derived server_url: {server_url}")
             elif server_url and not hub_url:
-                hub_url = server_url.replace('/api/metrics', '')
+                hub_url = _get_base_url(server_url)
                 print(f"[CONFIG] Using server_url: {server_url}")
                 print(f"[CONFIG] Derived hub_url: {hub_url}")
             elif hub_url and server_url:
@@ -2534,7 +2578,7 @@ def load_config() -> Dict[str, Any]:
     print("[CONFIG] Loaded configuration from environment variables")
     
     return {
-        "hub_url": hub_url or server_url.replace('/api/metrics', ''),
+        "hub_url": hub_url or _get_base_url(server_url),
         "server_url": server_url,
         "api_key": api_key,
         "interval": interval,
@@ -2723,7 +2767,7 @@ def check_for_updates(config: Dict[str, Any], ws_client: Optional[Any] = None) -
         tuple: (bool, str, str) - (True if update available, new_version, checksum)
     """
     try:
-        base_url = config['server_url'].replace('/api/metrics', '')
+        base_url = _get_base_url(config['server_url'])
         version_url = f"{base_url}/api/agent/version"
         
         headers = {
@@ -2819,7 +2863,7 @@ def auto_update(config: Dict[str, Any], new_version: str, expected_checksum: Opt
     temp_file = "/tmp/monitoring_agent_new.py"
     
     try:
-        base_url = config['server_url'].replace('/api/metrics', '')
+        base_url = _get_base_url(config['server_url'])
         download_url = f"{base_url}/api/agent/download"
         
         headers = {
@@ -3026,7 +3070,7 @@ def send_update_result(config: Dict[str, Any], success: bool, version: str, erro
         bool: True if result was sent successfully
     """
     try:
-        base_url = config['server_url'].replace('/api/metrics', '')
+        base_url = _get_base_url(config['server_url'])
         result_url = f"{base_url}/api/agent/update-result"
         
         headers = {
@@ -3852,10 +3896,15 @@ def send_metrics(metrics: Dict[str, Any], config: Dict[str, Any], queue: Any) ->
                         queue.clear()
                         print(f"[QUEUE] Replayed all {sent_count} queued metrics, queue cleared")
                     elif sent_count > 0:
-                        queue.clear()
-                        for entry in queued_metrics[sent_count:]:
-                            queue.add(entry["metrics"])
-                        print(f"[QUEUE] Partially replayed {sent_count}/{len(queued_metrics)} metrics, {len(queued_metrics) - sent_count} kept")
+                        remaining = queued_metrics[sent_count:]
+                        max_keep = max(0, queue.MAX_QUEUE_SIZE - len(remaining))
+                        try:
+                            queue.clear()
+                            for entry in remaining[:max_keep]:
+                                queue.add(entry["metrics"])
+                        except Exception as q_err:
+                            print(f"[QUEUE] Error updating queue after partial replay: {q_err}")
+                        print(f"[QUEUE] Partially replayed {sent_count}/{len(queued_metrics)} metrics, {len(remaining)} kept")
                     else:
                         print(f"[QUEUE] Failed to replay queued metrics, keeping in queue")
                 

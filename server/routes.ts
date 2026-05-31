@@ -11,6 +11,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import crypto from "crypto";
 import bcrypt from "bcrypt";
+import { encryptPassword } from "./crypto";
 import { storage } from "./storage";
 import { db } from "./db";
 import { loginSchema, insertNoteSchema, updateNoteSchema, insertCategorySchema, updateCategorySchema, insertSiteSchema, updateSiteSchema, insertSiteCategorySchema, updateSiteCategorySchema, insertFileSchema, updateFileSchema, insertFileCategorySchema, updateFileCategorySchema, insertServerSchema, updateServerSchema, insertMetricSchema, insertTriggerSchema, updateTriggerSchema, insertDashboardWidgetSchema, updateDashboardWidgetSchema, insertServerGroupSchema, updateServerGroupSchema, insertServerTagSchema, insertReminderSchema, updateReminderSchema, topProblematicQuerySchema, heatmapQuerySchema, agentRegisterSchema, insertScriptSchema, updateScriptSchema } from "@shared/schema";
@@ -291,6 +292,14 @@ async function evaluateTriggersInternal(serverId: string, metric: any, server: a
               conditionMet = process.status === "stopped";
               currentValue = process.status === "stopped" ? 0 : 1;
             }
+          }
+          break;
+        case "docker":
+          if (trigger.dockerContainerId && metric.processMetrics && Array.isArray(metric.processMetrics)) {
+            const dockerContainer = (metric.processMetrics as any[]).find(
+              (proc: any) => proc.name === trigger.dockerContainerId || proc.id === trigger.dockerContainerId
+            );
+            currentValue = (dockerContainer && dockerContainer.status === 'running') ? 1 : 0;
           }
           break;
       }
@@ -1271,6 +1280,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/sites", requireAuth, async (req, res) => {
     try {
       const validatedData = insertSiteSchema.parse(req.body);
+      if (validatedData.password && process.env.ENCRYPTION_KEY) {
+        validatedData.password = encryptPassword(validatedData.password);
+      }
       const site = await storage.createSite(validatedData);
       res.status(201).json(site);
     } catch (error) {
@@ -1284,6 +1296,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.patch("/api/sites/:id", requireAuth, async (req, res) => {
     try {
       const validatedData = updateSiteSchema.parse(req.body);
+      if (validatedData.password && process.env.ENCRYPTION_KEY) {
+        validatedData.password = encryptPassword(validatedData.password);
+      }
       const site = await storage.updateSite(req.params.id, validatedData);
       if (!site) {
         return res.status(404).json({ message: "Site not found" });
@@ -3045,6 +3060,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { id: serverId, serviceName, action } = req.params;
 
+      const ALLOWED_SERVICE_ACTIONS = new Set(["start", "stop", "restart", "status", "enable", "disable"]);
+      if (!ALLOWED_SERVICE_ACTIONS.has(action)) {
+        return res.status(400).json({ message: `Invalid service action: ${action}` });
+      }
+
       if (!isAgentConnected(serverId)) {
         return res.status(503).json({ 
           message: "Agent is not connected",
@@ -3376,6 +3396,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const { id: serverId, action } = req.params;
       const params = req.body || {};
 
+      const ALLOWED_SYSTEM_ACTIONS = new Set(["reboot", "shutdown", "update", "info"]);
+      if (!ALLOWED_SYSTEM_ACTIONS.has(action)) {
+        return res.status(400).json({ message: `Invalid system action: ${action}` });
+      }
+
       if (!isAgentConnected(serverId)) {
         return res.status(503).json({ 
           message: "Agent is not connected",
@@ -3466,6 +3491,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "PID is required" });
       }
 
+      const pidNum = parseInt(pid, 10);
+      if (!Number.isInteger(pidNum) || pidNum <= 0) {
+        return res.status(400).json({ message: "PID must be a positive integer" });
+      }
+
+      const ALLOWED_SIGNALS = new Set(["TERM", "KILL", "HUP", "INT", "QUIT", "USR1", "USR2"]);
+      if (!ALLOWED_SIGNALS.has(signal)) {
+        return res.status(400).json({ message: `Invalid signal: ${signal}` });
+      }
+
       if (!isAgentConnected(serverId)) {
         return res.status(503).json({ 
           message: "Agent is not connected",
@@ -3478,7 +3513,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         type: "command",
         commandId,
         action: "process.kill",
-        params: { pid: parseInt(pid, 10), signal },
+        params: { pid: pidNum, signal },
         timestamp: new Date().toISOString()
       };
 

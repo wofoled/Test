@@ -36,11 +36,16 @@ export function useWebSocket(enabled: boolean = true): UseWebSocketReturn {
     if (!enabled) return;
     
     isMounted.current = true;
+    reconnectAttempts.current = 0;
 
     const getReconnectDelay = () => {
-      const baseDelay = Math.min(1000 * Math.pow(2, reconnectAttempts.current), maxReconnectDelay);
-      const jitter = baseDelay * (0.5 + Math.random()); // Теперь даёт 50-150%
-      return Math.floor(Math.min(jitter, maxReconnectDelay)); // Не превышаем max
+      const attempt = reconnectAttempts.current;
+      const baseDelay = Math.min(1000 * Math.pow(2, attempt), maxReconnectDelay);
+      if (baseDelay >= maxReconnectDelay) {
+        return maxReconnectDelay;
+      }
+      const jitter = baseDelay * (0.5 + Math.random() * 0.5); // 50–100% от base
+      return Math.floor(Math.min(jitter, maxReconnectDelay));
     };
 
     const connect = () => {
@@ -79,8 +84,8 @@ export function useWebSocket(enabled: boolean = true): UseWebSocketReturn {
           console.log("WebSocket disconnected");
           setIsConnected(false);
           
-          const delay = getReconnectDelay();
           reconnectAttempts.current++;
+          const delay = getReconnectDelay();
           console.log(`WebSocket connection failed, retrying in ${delay / 1000}s (attempt ${reconnectAttempts.current})`);
           
           reconnectTimeout.current = setTimeout(() => {
@@ -93,8 +98,8 @@ export function useWebSocket(enabled: boolean = true): UseWebSocketReturn {
         console.error("Failed to create WebSocket:", error);
         if (!isMounted.current) return;
         
-        const delay = getReconnectDelay();
         reconnectAttempts.current++;
+        const delay = getReconnectDelay();
         console.log(`WebSocket connection failed, retrying in ${delay / 1000}s (attempt ${reconnectAttempts.current})`);
         reconnectTimeout.current = setTimeout(() => {
           if (isMounted.current) {

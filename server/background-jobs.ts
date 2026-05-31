@@ -239,9 +239,9 @@ export function startBackgroundJobs(): void {
   }
   
   // Run immediately on startup
-  checkOfflineServers();
-  cleanupOldMetrics();
-  cleanupOldRecords();
+  checkOfflineServers().catch(err => log(`Error in initial checkOfflineServers: ${err}`));
+  cleanupOldMetrics().catch(err => log(`Error in initial cleanupOldMetrics: ${err}`));
+  cleanupOldRecords().catch(err => log(`Error in initial cleanupOldRecords: ${err}`));
   
   // Run metrics aggregation on startup (async, don't block)
   runMetricsAggregation().catch(err => {

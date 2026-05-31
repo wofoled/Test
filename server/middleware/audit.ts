@@ -31,7 +31,11 @@ export const auditMiddleware = async (
       const entity = extractEntityFromPath(path);
       const action = `${method} ${path}`;
       const entityId = extractEntityId(path, body);
-      const changes = req.body;
+      const MAX_AUDIT_BODY_SIZE = 10 * 1024; // 10 KB
+      const rawChangesStr = JSON.stringify(req.body);
+      const changes = rawChangesStr.length > MAX_AUDIT_BODY_SIZE
+        ? `[body too large: ${rawChangesStr.length} bytes, omitted]`
+        : req.body;
 
       auditService
         .logAction(req.user!.id, action, entity, entityId, changes, req)

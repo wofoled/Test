@@ -62,8 +62,8 @@ export class MonitoringService {
           return true;
       }
     } catch (error) {
-      console.error("[MonitoringService] Error parsing schedule:", error);
-      return true;
+      console.error("[MonitoringService] Error parsing schedule, suppressing trigger:", error);
+      return false;
     }
   }
 
@@ -139,99 +139,4 @@ export class MonitoringService {
     return this.storage.createAlertHistory(alert);
   }
 
-  private checkDockerContainerStatus(metric: Metric, containerId: string | null | undefined): number {
-    if (!containerId) return 0;
-    
-    // Check in processMetrics for docker container status
-    if (metric.processMetrics && Array.isArray(metric.processMetrics)) {
-      const container = (metric.processMetrics as any[]).find(
-        (proc: any) => proc.name === containerId || proc.pid?.toString() === containerId
-      );
-      if (container) {
-        // Return 1 if running, 0 if not found or stopped
-        return container.status === 'running' ? 1 : 0;
-      }
-    }
-    
-    // Fallback: check docker containers count (basic check)
-    // If docker containers are running, return 1, otherwise 0
-    return metric.dockerContainersRunning > 0 ? 1 : 0;
-  }
-
-  async evaluateTriggers(serverId: string, metric: Metric, server: Server, triggerCooldowns: Map<string, number>, triggerConditionMet: Map<string, number>): Promise<{ shouldAlert: boolean; trigger?: Trigger; currentValue?: number }[]> {
-    const triggers = await this.getTriggers(serverId);
-    const enabledTriggers = triggers.filter(t => t.enabled);
-    const now = Date.now();
-    const results = [];
-
-    for (const trigger of enabledTriggers) {
-      let conditionMet = false;
-      let currentValue = 0;
-
-      switch (trigger.metricType) {
-        case "cpu":
-          currentValue = metric.cpuUsage;
-          break;
-        case "ram":
-          currentValue = metric.ramTotal > 0
-            ? Math.round((metric.ramUsed / metric.ramTotal) * 100)
-            : 0;
-          break;
-        case "disk":
-          currentValue = metric.diskTotal > 0
-            ? Math.round((metric.diskUsed / metric.diskTotal) * 100)
-            : 0;
-          break;
-        case "docker":
-          currentValue = this.checkDockerContainerStatus(metric, trigger.dockerContainerId);
-          break;
-      }
-
-      switch (trigger.condition) {
-        case ">":
-          conditionMet = currentValue > trigger.threshold;
-          break;
-        case ">=":
-          conditionMet = currentValue >= trigger.threshold;
-          break;
-        case "<":
-          conditionMet = currentValue < trigger.threshold;
-          break;
-        case "<=":
-          conditionMet = currentValue <= trigger.threshold;
-          break;
-        case "==":
-          conditionMet = currentValue === trigger.threshold;
-          break;
-      }
-
-      if (conditionMet) {
-        const lastMetTime = triggerConditionMet.get(trigger.id) || 0;
-        
-        if (lastMetTime === 0) {
-          triggerConditionMet.set(trigger.id, now);
-        } else {
-          const elapsedMs = now - lastMetTime;
-          const requiredMs = trigger.duration * 1000;
-
-          if (elapsedMs >= requiredMs) {
-            const lastCooldown = triggerCooldowns.get(trigger.id) || 0;
-            const cooldownMs = 5 * 60 * 1000;
-
-            if (now - lastCooldown >= cooldownMs) {
-              results.push({
-                shouldAlert: true,
-                trigger,
-                currentValue,
-              });
-            }
-          }
-        }
-      } else {
-        triggerConditionMet.delete(trigger.id);
-      }
-    }
-
-    return results;
-  }
 }

@@ -641,7 +641,29 @@ async function handleAgentMessage(ws: AgentWebSocket, message: any): Promise<voi
         }));
       }
       break;
-      
+
+    case 'logs_stream_output':
+      broadcastToClients({
+        type: 'log_update',
+        serverId: ws.serverId,
+        sessionId: message.sessionId,
+        line: message.line
+      });
+      break;
+
+    case 'terminal_exit': {
+      const exitTerminalWs = terminalClients.get(message.sessionId);
+      if (exitTerminalWs && exitTerminalWs.readyState === WebSocket.OPEN) {
+        exitTerminalWs.send(JSON.stringify({
+          type: 'terminal_exit',
+          sessionId: message.sessionId,
+          code: message.code
+        }));
+      }
+      terminalClients.delete(message.sessionId);
+      break;
+    }
+
     default:
       log(`Unknown message type from agent ${ws.serverId}: ${type}`);
   }

@@ -76,10 +76,13 @@ export class BackupService {
           return;
         }
 
-        // Parse artifacts from stdout
+        // Parse artifacts from stdout — only lines that look like absolute file paths
         const artifacts = stdout
           .split("\n")
-          .filter((line) => line.trim().length > 0);
+          .filter((line) => {
+            const trimmed = line.trim();
+            return trimmed.length > 0 && trimmed.startsWith('/');
+          });
 
         resolve({
           success: true,
