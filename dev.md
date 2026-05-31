@@ -1,7 +1,7 @@
 # Анализ кодовой базы: баги, проблемы, недоработки
 
 > Дата анализа: 2026-05-31  
-> Охват: `monitoring_agent.py`, `server/routes.ts`, `server/websocket.ts`, `server/services/MonitoringService.ts`, `server/background-jobs.ts`, `shared/schema.ts`, `client/src/hooks/useWebSocket.ts`, `client/src/components/ServersModule.tsx`
+> Охват: `monitoring_agent.py`, `server/routes.ts`, `server/websocket.ts`, `server/services/MonitoringService.ts`, `server/services/MetricsAggregationService.ts`, `server/services/ReminderService.ts`, `server/services/TelegramService.ts`, `server/services/BackupService.ts`, `server/services/AuditService.ts`, `server/background-jobs.ts`, `server/storage.ts`, `server/auth.ts`, `server/session.ts`, `server/crypto.ts`, `server/middleware/audit.ts`, `server/index.ts`, `shared/schema.ts`, `client/src/lib/queryClient.ts`, `client/src/hooks/useWebSocket.ts`, `client/src/components/ServersModule.tsx`, `client/src/components/AdminModule.tsx`, `client/src/components/ScriptsModule.tsx`, `client/src/components/SitesModule.tsx`, `client/src/components/DashboardModule.tsx`
 
 ---
 
@@ -188,7 +188,47 @@ API-ключ передаётся как query-параметр. Ключ буд
 
 ---
 
-### 14. `send_update_result` без HTTP-таймаута
+### 14. `ReminderService`: triggerDate обновляется до подтверждения отправки Telegram
+
+**Файл:** `server/services/ReminderService.ts`
+
+В `processReminder` следующая дата срабатывания вычисляется и сохраняется в БД **до** того, как Telegram-сообщение успешно отправлено. Если `TelegramService.sendMessage` выбрасывает исключение или возвращает неуспех — reminder уже сдвинут на следующий цикл. Пользователь пропустит уведомление, но дата тихо продвинется вперёд.
+
+---
+
+### 15. `MetricsAggregationService`: нет UNIQUE-ограничения на агрегированных метриках
+
+**Файл:** `server/services/MetricsAggregationService.ts` / `shared/schema.ts`
+
+В `aggregateHourly` после агрегации вызывается `deleteMetricsByDateRange`, после чего вставляется строка `aggregated_metric`. Индекс в схеме:
+```typescript
+serverPeriodIdx: index(...).on(table.serverId, table.periodType, table.periodStart)
+```
+— это обычный индекс, **не уникальный**. При рестарте сервера в середине цикла агрегации одни и те же временные окна агрегируются повторно — в таблице появляются дубликаты. Запросы аналитики начнут возвращать удвоенные значения.
+
+---
+
+### 16. `MetricsAggregationService`: 720+ DB-запросов при старте на каждый сервер
+
+**Файл:** `server/services/MetricsAggregationService.ts`
+
+`runMetricsAggregation` последовательно вызывает `aggregateOldMetrics`, который итерирует 30 дней × 24 часа = 720 вызовов агрегации на **каждый** сервер. При 10+ серверах это 7200+ запросов к БД на старте, способных заблокировать соединения на несколько минут. Нет батчинга, нет параллелизации с лимитом concurrency.
+
+---
+
+### 17. `handle_service_*` в агенте: `params['name']` передаётся в subprocess без санитизации
+
+**Файл:** `monitoring_agent.py`, `handle_service_start`, `handle_service_stop`, `handle_service_restart` и аналоги
+
+```python
+subprocess.run(['systemctl', 'start', params['name']], check=True, timeout=60)
+```
+
+`params['name']` берётся напрямую из тела WS-команды от сервера. При использовании shell=False (список аргументов) инъекция через пробелы невозможна — это правильно. Однако имя сервиса не валидируется форматом (`[a-zA-Z0-9._-]+`). Аутентифицированный пользователь или скомпрометированный сервер может передать имя с Path traversal (`../../etc/shadow`) или пустую строку — systemctl может отреагировать непредсказуемо.
+
+---
+
+### 18. `send_update_result` без HTTP-таймаута
 
 **Файл:** `monitoring_agent.py`, функция `send_update_result`
 
@@ -196,7 +236,7 @@ API-ключ передаётся как query-параметр. Ключ буд
 
 ---
 
-### 15. Таймер `schedule_update_check` не перезапускается при сбое
+### 19. Таймер `schedule_update_check` не перезапускается при сбое
 
 **Файл:** `monitoring_agent.py`, функция `schedule_update_check`
 
@@ -204,7 +244,7 @@ API-ключ передаётся как query-параметр. Ключ буд
 
 ---
 
-### 16. `completedCommands` Set растёт без ограничения (до `MAX_COMPLETED_ENTRIES`)
+### 20. `completedCommands` Set растёт без ограничения (до `MAX_COMPLETED_ENTRIES`)
 
 **Файл:** `server/websocket.ts`, строки ~98–118
 
@@ -212,7 +252,7 @@ API-ключ передаётся как query-параметр. Ключ буд
 
 ---
 
-### 17. Нет whitelist на `service/:action` и `system/:action`
+### 21. Нет whitelist на `service/:action` и `system/:action`
 
 **Файл:** `server/routes.ts`, строки ~3059 и ~3390
 
@@ -225,7 +265,7 @@ action: `system.${action}`,    // аналогично
 
 ---
 
-### 18. PID не валидируется перед отправкой агенту
+### 22. PID не валидируется перед отправкой агенту
 
 **Файл:** `server/routes.ts`, строка ~3481
 
@@ -239,7 +279,7 @@ params: { pid: parseInt(pid, 10), signal },
 
 ## АРХИТЕКТУРНЫЕ НЕДОСТАТКИ
 
-### 19. Дублирование логики оценки триггеров
+### 23. Дублирование логики оценки триггеров
 
 Существуют две реализации одной функциональности:
 - `evaluateTriggersInternal` в `server/routes.ts` — **активна**, используется везде
@@ -249,13 +289,13 @@ params: { pid: parseInt(pid, 10), signal },
 
 ---
 
-### 20. Вся бизнес-логика триггеров в одном файле `routes.ts`
+### 24. Вся бизнес-логика триггеров в одном файле `routes.ts`
 
 `evaluateTriggersInternal` со всей логикой Telegram, recovery, escalation, cooldown — находится внутри `routes.ts` (4000 строк). Это делает её невозможной для unit-тестирования изолированно.
 
 ---
 
-### 21. In-memory Maps без персистентности = деградация после рестарта
+### 25. In-memory Maps без персистентности = деградация после рестарта
 
 Дополнение к п. 7. Все критические состояния хранятся только в памяти:
 - `pendingAcks` — ACK-ожидания (websocket.ts)
@@ -266,7 +306,7 @@ Blue/green деплой, OOM-рестарт, плановое обновлени
 
 ---
 
-### 22. `ServersModule.tsx` — монолитный файл на 6079 строк
+### 26. `ServersModule.tsx` — монолитный файл на 6079 строк
 
 **Файл:** `client/src/components/ServersModule.tsx`
 
@@ -274,7 +314,7 @@ Blue/green деплой, OOM-рестарт, плановое обновлени
 
 ---
 
-### 23. `useWebSocket.ts`: `WebSocketMessage.type` — неполный union
+### 27. `useWebSocket.ts`: `WebSocketMessage.type` — неполный union
 
 **Файл:** `client/src/hooks/useWebSocket.ts`, строка 4
 
@@ -286,7 +326,7 @@ type: "metrics" | "server_status" | "trigger_alert" | "command_completed" | "log
 
 ---
 
-### 24. Нет подтверждения о завершении команды на стороне клиента
+### 28. Нет подтверждения о завершении команды на стороне клиента
 
 **Файл:** `client/src/hooks/useWebSocket.ts`
 
@@ -294,9 +334,21 @@ type: "metrics" | "server_status" | "trigger_alert" | "command_completed" | "log
 
 ---
 
+### 29. `queryClient.staleTime: Infinity` — данные никогда не обновляются автоматически
+
+**Файл:** `client/src/lib/queryClient.ts`
+
+```typescript
+staleTime: Infinity,
+```
+
+Все React Query запросы кешируются бесконечно. Данные не перезапрашиваются при возврате на вкладку, переключении маршрута или повторном фокусе окна. Реальные данные (статус серверов, метрики, алерты) будут показываться в устаревшем состоянии, если не произошла явная инвалидация. Для большинства сущностей (триггеры, группы, теги) это означает что после изменений из другого браузера/сессии — данные не обновятся без ручного рефреша страницы.
+
+---
+
 ## ЛОГИЧЕСКИЕ БАГИ
 
-### 25. Cooldown в `MonitoringService.evaluateTriggers` захардкожен, не использует константу
+### 30. Cooldown в `MonitoringService.evaluateTriggers` захардкожен, не использует константу
 
 **Файл:** `server/services/MonitoringService.ts`, строка ~219
 
@@ -308,7 +360,7 @@ const cooldownMs = 5 * 60 * 1000; // hardcoded
 
 ---
 
-### 26. `checkDockerContainerStatus` — некорректный fallback
+### 31. `checkDockerContainerStatus` — некорректный fallback
 
 **Файл:** `server/services/MonitoringService.ts`, строки 142–158
 
@@ -316,7 +368,7 @@ const cooldownMs = 5 * 60 * 1000; // hardcoded
 
 ---
 
-### 27. `isWithinSchedule` возвращает `true` при ошибке парсинга
+### 32. `isWithinSchedule` возвращает `true` при ошибке парсинга
 
 **Файл:** `server/services/MonitoringService.ts`, строка ~64
 
@@ -330,7 +382,7 @@ const cooldownMs = 5 * 60 * 1000; // hardcoded
 
 ---
 
-### 28. `evaluateTriggersAsync`: очередь не очищается при отмене
+### 33. `evaluateTriggersAsync`: очередь не очищается при отмене
 
 **Файл:** `server/routes.ts`, строки ~459–485
 
@@ -338,7 +390,7 @@ const cooldownMs = 5 * 60 * 1000; // hardcoded
 
 ---
 
-### 29. При replaying очереди метрик неверная обработка частичной удачи
+### 34. При replaying очереди метрик неверная обработка частичной удачи
 
 **Файл:** `monitoring_agent.py`, строки ~3854–3857
 
@@ -353,7 +405,7 @@ elif sent_count > 0:
 
 ---
 
-### 30. `MetricsQueue.add()` не проверяет лимит при replay
+### 35. `MetricsQueue.add()` не проверяет лимит при replay
 
 **Файл:** `monitoring_agent.py`, функция `send_metrics`
 
@@ -361,7 +413,7 @@ elif sent_count > 0:
 
 ---
 
-### 31. Проверка состояния online/offline не учитывает интервал метрик
+### 36. Проверка состояния online/offline не учитывает интервал метрик
 
 **Файл:** `server/background-jobs.ts`, строка 10
 
@@ -373,9 +425,54 @@ const OFFLINE_TIMEOUT = 5 * 60 * 1000; // 5 минут
 
 ---
 
+### 37. `ReminderService.calculateNextTrigger` бросает исключение на неизвестном `repeat`
+
+**Файл:** `server/services/ReminderService.ts`
+
+```typescript
+default:
+  throw new Error(`Unknown repeat type: ${reminder.repeat}`);
+```
+
+Если в БД оказалось неожиданное значение `repeat` (например, из-за прямого редактирования или будущей миграции), весь `processReminder` упадёт. Исключение поглощается внешним `try/catch`, но reminder не дезактивируется и не переносится — он просто молча пропустит срабатывание. В следующий вызов шедулера ситуация повторится бесконечно.
+
+---
+
+### 38. Cron ID на агенте — порядковый индекс, не стабильный идентификатор
+
+**Файл:** `monitoring_agent.py`, `handle_cron_list`
+
+```python
+"id": f"cron-{job_count}",
+```
+
+ID cron-задания — просто порядковый номер при листинге (`cron-0`, `cron-1`, ...). Если между `list` и `delete`/`edit` crontab изменяется извне (другой пользователь, другой процесс), индексы сдвинутся — будет удалена или отредактирована не та задача.
+
+---
+
+### 39. `DashboardModule`: N параллельных PATCH-запросов при каждом изменении раскладки
+
+**Файл:** `client/src/components/DashboardModule.tsx`
+
+```typescript
+Promise.all(layouts.map(...apiRequest("PATCH", ...)))
+```
+
+При каждом перетаскивании или ресайзе виджета создаётся по одному PATCH-запросу на **каждый виджет** в раскладке одновременно. При 10 виджетах — 10 параллельных запросов после каждого drag-end. Нет батчинга в один запрос с массивом.
+
+---
+
+### 40. `BackupService`: вывод скрипта парсится как пути к артефактам
+
+**Файл:** `server/services/BackupService.ts`
+
+Артефакты резервной копии извлекаются из stdout скрипта построчно — каждая строка stdout считается путём к файлу. Если скрипт резервного копирования выводит прогресс-бар, диагностические сообщения или предупреждения — они становятся фиктивными "путями к артефактам" в базе данных.
+
+---
+
 ## МЕЛКИЕ БАГИ И НЕДОРАБОТКИ
 
-### 32. `useWebSocket.ts`: reconnect delay рассчитывается до инкремента счётчика
+### 41. `useWebSocket.ts`: reconnect delay рассчитывается до инкремента счётчика
 
 **Файл:** `client/src/hooks/useWebSocket.ts`, строки 82–84
 
@@ -388,7 +485,7 @@ reconnectAttempts.current++;       // инкрементируется ПОСЛ�
 
 ---
 
-### 33. `reconnectAttempts` никогда не сбрасывается если уже есть активное соединение
+### 42. `reconnectAttempts` никогда не сбрасывается если уже есть активное соединение
 
 **Файл:** `client/src/hooks/useWebSocket.ts`
 
@@ -396,7 +493,7 @@ reconnectAttempts.current++;       // инкрементируется ПОСЛ�
 
 ---
 
-### 34. `background-jobs.ts`: функции запускаются без `await` при старте
+### 43. `background-jobs.ts`: функции запускаются без `await` при старте
 
 **Файл:** `server/background-jobs.ts`, строки 242–244
 
@@ -410,7 +507,7 @@ cleanupOldRecords();        // не await
 
 ---
 
-### 35. Backup job логирует успех до реальной проверки артефактов
+### 44. Backup job логирует успех до реальной проверки артефактов
 
 **Файл:** `server/background-jobs.ts`, строка ~125
 
@@ -418,7 +515,7 @@ Telegram-уведомление об успешном бэкапе отправ�
 
 ---
 
-### 36. `MonitoringService.evaluateTriggers` не обрабатывает snooze
+### 45. `MonitoringService.evaluateTriggers` не обрабатывает snooze
 
 **Файл:** `server/services/MonitoringService.ts`
 
@@ -434,7 +531,7 @@ if (trigger.snoozedUntil && new Date(trigger.snoozedUntil).getTime() > now) {
 
 ---
 
-### 37. `getReconnectDelay` в `useWebSocket.ts`: jitter некорректно ограничен
+### 46. `getReconnectDelay` в `useWebSocket.ts`: jitter некорректно ограничен
 
 **Файл:** `client/src/hooks/useWebSocket.ts`, строки 41–44
 
@@ -448,7 +545,7 @@ return Math.floor(Math.min(jitter, maxReconnectDelay));
 
 ---
 
-### 38. Нет явной валидации метрик при приёме через HTTP fallback
+### 47. Нет явной валидации метрик при приёме через HTTP fallback
 
 **Файл:** `server/routes.ts`
 
@@ -456,11 +553,68 @@ return Math.floor(Math.min(jitter, maxReconnectDelay));
 
 ---
 
-### 39. Метод `handle_backup_status` отвечает на `backup.list` через `backup.status`
+### 48. Метод `handle_backup_status` отвечает на `backup.list` через `backup.status`
 
 **Файл:** `monitoring_agent.py`
 
 В `ALLOWED_COMMANDS` зарегистрировано `backup.list`. Маршрут в `routes.ts` отправляет команду `backup.status`. В агенте есть `handle_backup_list` и `handle_backup_status` как отдельные методы. Необходимо убедиться что routes.ts использует именно `backup.list`, а не `backup.status` — иначе возвращаются разные данные.
+
+---
+
+### 49. `audit.ts` middleware: тело запроса сохраняется в `audit_logs.changes` без ограничений
+
+**Файл:** `server/middleware/audit.ts`
+
+`req.body` целиком (включая загружаемые файлы, большие JSON) сохраняется в колонку `changes` текстового типа без проверки размера. Загрузка большого файла через форму может записать мегабайты бинарных данных в таблицу аудита.
+
+---
+
+### 50. `generateSessionId` в `auth.ts` использует `Math.random()`
+
+**Файл:** `server/auth.ts`
+
+```typescript
+// использует Math.random() вместо crypto.randomUUID() / crypto.randomBytes()
+```
+
+`Math.random()` не является криптографически стойким генератором. Идентификаторы сессий предсказуемы. Следует использовать `crypto.randomUUID()` или `crypto.randomBytes(32).toString('hex')`.
+
+---
+
+### 51. `crypto.ts`: статическая соль `"salt"` в `scryptSync`
+
+**Файл:** `server/crypto.ts`
+
+```typescript
+crypto.scryptSync(key, "salt", 32)
+```
+
+Жёстко прошитая соль `"salt"` устраняет цель использования scrypt — защиту от атак по словарю и rainbow tables. Соль должна быть случайной и уникальной для каждого значения.
+
+---
+
+### 52. Пароли сайтов (`sites`) хранятся в открытом виде
+
+**Файл:** `server/storage.ts`, `shared/schema.ts`
+
+В `MemStorage.createSite` пароль сохраняется как есть:
+```typescript
+password: insertSite.password || "",
+```
+
+Функция `encryptPassword` из `server/crypto.ts` существует, но к паролям записей `sites` **не применяется**. В отличие от паролей категорий (`categories`, `siteCategories`, `fileCategories`), которые хешируются через bcrypt в `routes.ts` перед сохранением, пароли от конкретных сайтов/аккаунтов хранятся plaintext. Если у злоумышленника есть доступ к БД — все сохранённые пароли компрометируются мгновенно.
+
+---
+
+### 53. `ScriptsModule.tsx`: команда `curl | bash` показывается без предупреждения
+
+**Файл:** `client/src/components/ScriptsModule.tsx`
+
+```typescript
+curl ${window.location.origin}/api/scripts/${script.id}.sh | bash
+```
+
+Команда pipe-to-bash формируется и отображается в интерфейсе без каких-либо предупреждений. Пользователь может скопировать и выполнить её не задумываясь. Минимум нужен дисклеймер об опасности выполнения скриптов из сети.
 
 ---
 
@@ -481,29 +635,43 @@ return Math.floor(Math.min(jitter, maxReconnectDelay));
 | 11 | URL через `.replace('/api/metrics', '')` — хрупко | agent.py | 🟠 Серьёзно |
 | 12 | SSL verify=False жёстко прошит | agent.py | 🟠 Серьёзно |
 | 13 | API-ключ в URL WebSocket | agent.py | 🟠 Серьёзно |
-| 14 | `send_update_result` без timeout | agent.py | 🟡 Среднее |
-| 15 | `schedule_update_check` не перезапускается при сбое | agent.py | 🟡 Среднее |
-| 16 | `completedCommands` удаляет не самые старые записи | websocket.ts | 🟡 Среднее |
-| 17 | Нет whitelist для `service/:action` и `system/:action` | routes.ts | 🟡 Среднее |
-| 18 | PID не валидируется, может быть NaN | routes.ts | 🟡 Среднее |
-| 19 | Дублирование логики триггеров | routes.ts, MonitoringService.ts | 🟡 Среднее |
-| 20 | Вся логика триггеров в routes.ts, нетестируемо | routes.ts | 🟡 Среднее |
-| 21 | In-memory Maps без персистентности | routes.ts, websocket.ts | 🟡 Среднее |
-| 22 | ServersModule.tsx — 6079 строк | ServersModule.tsx | 🟡 Среднее |
-| 23 | `WebSocketMessage.type` неполный union | useWebSocket.ts | 🟡 Среднее |
-| 24 | `lastMessage` не очередь — быстрые сообщения могут теряться | useWebSocket.ts | 🟡 Среднее |
-| 25 | Cooldown захардкожен в MonitoringService | MonitoringService.ts | 🟢 Малое |
-| 26 | `checkDockerContainerStatus` некорректный fallback | MonitoringService.ts | 🟡 Среднее |
-| 27 | `isWithinSchedule` fail-open при ошибке | MonitoringService.ts | 🟡 Среднее |
-| 28 | evaluationQueues не отменяются при удалении сервера | routes.ts | 🟡 Среднее |
-| 29 | Неатомарный replay очереди метрик | agent.py | 🟢 Малое |
-| 30 | Лимит очереди не проверяется при replay | agent.py | 🟢 Малое |
-| 31 | OFFLINE_TIMEOUT не учитывает metricsInterval агента | background-jobs.ts | 🟡 Среднее |
-| 32 | Reconnect delay: счётчик инкрементируется после вычисления | useWebSocket.ts | 🟢 Малое |
-| 33 | `reconnectAttempts` не сбрасывается при повторном enable | useWebSocket.ts | 🟢 Малое |
-| 34 | Startup-функции без await: ошибки проглатываются | background-jobs.ts | 🟢 Малое |
-| 35 | Backup успех логируется без проверки артефактов | background-jobs.ts | 🟢 Малое |
-| 36 | MonitoringService.evaluateTriggers не обрабатывает snooze | MonitoringService.ts | 🟢 Малое |
-| 37 | Jitter в useWebSocket теряет смысл на максимальной задержке | useWebSocket.ts | 🟢 Малое |
-| 38 | Нет строгой валидации входных метрик | routes.ts | 🟡 Среднее |
-| 39 | `backup.list` vs `backup.status` — несоответствие в routes | routes.ts, agent.py | 🟡 Среднее |
+| 14 | Reminder: triggerDate обновляется до подтверждения Telegram | ReminderService.ts | 🟠 Серьёзно |
+| 15 | aggregated_metrics: нет UNIQUE-ограничения — дубликаты при рестарте | MetricsAggregationService.ts, schema.ts | 🟠 Серьёзно |
+| 16 | 720+ DB-запросов на сервер при старте агрегации | MetricsAggregationService.ts | 🟠 Серьёзно |
+| 17 | `handle_service_*`: имя сервиса не валидируется форматом | agent.py | 🟡 Среднее |
+| 18 | `send_update_result` без timeout | agent.py | 🟡 Среднее |
+| 19 | `schedule_update_check` не перезапускается при сбое | agent.py | 🟡 Среднее |
+| 20 | `completedCommands` удаляет не самые старые записи | websocket.ts | 🟡 Среднее |
+| 21 | Нет whitelist для `service/:action` и `system/:action` | routes.ts | 🟡 Среднее |
+| 22 | PID не валидируется, может быть NaN | routes.ts | 🟡 Среднее |
+| 23 | Дублирование логики триггеров | routes.ts, MonitoringService.ts | 🟡 Среднее |
+| 24 | Вся логика триггеров в routes.ts, нетестируемо | routes.ts | 🟡 Среднее |
+| 25 | In-memory Maps без персистентности | routes.ts, websocket.ts | 🟡 Среднее |
+| 26 | ServersModule.tsx — 6079 строк | ServersModule.tsx | 🟡 Среднее |
+| 27 | `WebSocketMessage.type` неполный union | useWebSocket.ts | 🟡 Среднее |
+| 28 | `lastMessage` не очередь — быстрые сообщения могут теряться | useWebSocket.ts | 🟡 Среднее |
+| 29 | `staleTime: Infinity` — данные никогда не обновляются автоматически | queryClient.ts | 🟡 Среднее |
+| 30 | Cooldown захардкожен в MonitoringService | MonitoringService.ts | 🟢 Малое |
+| 31 | `checkDockerContainerStatus` некорректный fallback | MonitoringService.ts | 🟡 Среднее |
+| 32 | `isWithinSchedule` fail-open при ошибке | MonitoringService.ts | 🟡 Среднее |
+| 33 | evaluationQueues не отменяются при удалении сервера | routes.ts | 🟡 Среднее |
+| 34 | Неатомарный replay очереди метрик | agent.py | 🟢 Малое |
+| 35 | Лимит очереди не проверяется при replay | agent.py | 🟢 Малое |
+| 36 | OFFLINE_TIMEOUT не учитывает metricsInterval агента | background-jobs.ts | 🟡 Среднее |
+| 37 | `calculateNextTrigger` бросает на неизвестном repeat — reminder навсегда замолкает | ReminderService.ts | 🟡 Среднее |
+| 38 | Cron ID — порядковый индекс, удаление может попасть на другую задачу | agent.py | 🟠 Серьёзно |
+| 39 | Dashboard: N PATCH-запросов на каждый drag/resize виджета | DashboardModule.tsx | 🟢 Малое |
+| 40 | BackupService парсит весь stdout как пути к артефактам | BackupService.ts | 🟡 Среднее |
+| 41 | Reconnect delay: счётчик инкрементируется после вычисления | useWebSocket.ts | 🟢 Малое |
+| 42 | `reconnectAttempts` не сбрасывается при повторном enable | useWebSocket.ts | 🟢 Малое |
+| 43 | Startup-функции без await: ошибки проглатываются | background-jobs.ts | 🟢 Малое |
+| 44 | Backup успех логируется без проверки артефактов | background-jobs.ts | 🟢 Малое |
+| 45 | MonitoringService.evaluateTriggers не обрабатывает snooze | MonitoringService.ts | 🟢 Малое |
+| 46 | Jitter в useWebSocket теряет смысл на максимальной задержке | useWebSocket.ts | 🟢 Малое |
+| 47 | Нет строгой валидации входных метрик | routes.ts | 🟡 Среднее |
+| 48 | `backup.list` vs `backup.status` — несоответствие в routes | routes.ts, agent.py | 🟡 Среднее |
+| 49 | Тело запроса сохраняется в audit_logs без ограничения размера | middleware/audit.ts | 🟡 Среднее |
+| 50 | `generateSessionId` использует `Math.random()` | auth.ts | 🟡 Среднее |
+| 51 | `scryptSync` с захардкоженной солью `"salt"` | crypto.ts | 🟡 Среднее |
+| 52 | Пароли сайтов хранятся в открытом виде (encryptPassword не используется) | storage.ts, routes.ts | 🟠 Серьёзно |
+| 53 | `curl \| bash` без предупреждения пользователю | ScriptsModule.tsx | 🟢 Малое |
