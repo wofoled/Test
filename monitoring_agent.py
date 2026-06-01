@@ -124,6 +124,23 @@ def setup_logger() -> logging.Logger:
 
 logger = setup_logger()
 
+_VALID_SERVICE_NAME_RE = re.compile(r'^[a-zA-Z0-9:_.\-@\\]+(?:\.[a-z]+)?$')
+
+
+def _validate_service_name(name: str) -> None:
+    """Validate systemd unit name to prevent path traversal or injection.
+
+    Raises ValueError if the name is empty or contains invalid characters.
+    Valid systemd unit names consist of alphanumerics plus: . - _ @ \\ :
+    and may optionally end with a unit type suffix (.service, .socket, etc.).
+    """
+    if not name or not _VALID_SERVICE_NAME_RE.match(name):
+        raise ValueError(
+            f"Invalid service name {name!r}. "
+            "Allowed characters: alphanumeric, '.', '-', '_', '@', '\\\\', ':'."
+        )
+
+
 ALLOWED_COMMANDS = {
     'docker': ['list_containers', 'start', 'stop', 'restart', 'remove', 'pause', 'unpause', 
                'logs', 'logs_stream', 'logs_stream_stop', 'exec', 'inspect', 'list_images', 
@@ -627,8 +644,11 @@ class CommandHandler:
         """Start systemd service"""
         try:
             import subprocess
+            _validate_service_name(params['name'])
             subprocess.run(['systemctl', 'start', params['name']], check=True, timeout=60)
             return {"message": f"Service {params['name']} started"}
+        except ValueError as e:
+            raise Exception(str(e))
         except Exception as e:
             raise Exception(f"Failed to start service: {str(e)}")
     
@@ -636,8 +656,11 @@ class CommandHandler:
         """Stop systemd service"""
         try:
             import subprocess
+            _validate_service_name(params['name'])
             subprocess.run(['systemctl', 'stop', params['name']], check=True, timeout=60)
             return {"message": f"Service {params['name']} stopped"}
+        except ValueError as e:
+            raise Exception(str(e))
         except Exception as e:
             raise Exception(f"Failed to stop service: {str(e)}")
     
@@ -645,8 +668,11 @@ class CommandHandler:
         """Restart systemd service"""
         try:
             import subprocess
+            _validate_service_name(params['name'])
             subprocess.run(['systemctl', 'restart', params['name']], check=True, timeout=60)
             return {"message": f"Service {params['name']} restarted"}
+        except ValueError as e:
+            raise Exception(str(e))
         except Exception as e:
             raise Exception(f"Failed to restart service: {str(e)}")
     
@@ -654,8 +680,11 @@ class CommandHandler:
         """Enable systemd service at boot"""
         try:
             import subprocess
+            _validate_service_name(params['name'])
             subprocess.run(['systemctl', 'enable', params['name']], check=True, timeout=30)
             return {"message": f"Service {params['name']} enabled at boot"}
+        except ValueError as e:
+            raise Exception(str(e))
         except Exception as e:
             raise Exception(f"Failed to enable service: {str(e)}")
     
@@ -663,8 +692,11 @@ class CommandHandler:
         """Disable systemd service at boot"""
         try:
             import subprocess
+            _validate_service_name(params['name'])
             subprocess.run(['systemctl', 'disable', params['name']], check=True, timeout=30)
             return {"message": f"Service {params['name']} disabled at boot"}
+        except ValueError as e:
+            raise Exception(str(e))
         except Exception as e:
             raise Exception(f"Failed to disable service: {str(e)}")
     
@@ -672,6 +704,7 @@ class CommandHandler:
         """Get systemd service status"""
         try:
             import subprocess
+            _validate_service_name(params['name'])
             result = subprocess.run(
                 ['systemctl', 'status', params['name']],
                 capture_output=True,
@@ -3954,7 +3987,7 @@ class WebSocketClient:
         
         parsed = urlparse(hub_url)
         ws_scheme = 'wss' if parsed.scheme == 'https' else 'ws'
-        self.ws_url = f"{ws_scheme}://{parsed.netloc}/ws-agent?api_key={api_key}"
+        self.ws_url = f"{ws_scheme}://{parsed.netloc}/ws-agent"
         
         self.ws: Optional[WebSocketApp] = None
         self.connected = False
@@ -3986,7 +4019,11 @@ class WebSocketClient:
             )
             
             self.running = True
-            sslopt = {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
+            ssl_verify = os.environ.get("AGENT_SSL_VERIFY", "true").lower() not in ("0", "false", "no")
+            if ssl_verify:
+                sslopt = {}
+            else:
+                sslopt = {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
             self.ws.run_forever(ping_interval=self.ping_interval, ping_timeout=10, sslopt=sslopt)
             
         except Exception as e:

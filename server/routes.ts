@@ -1764,6 +1764,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete("/api/servers/:id", requireAuth, async (req, res) => {
     try {
+      // Clear any pending trigger evaluations for this server (#33)
+      evaluationQueues.delete(req.params.id);
       const deleted = await storage.deleteServer(req.params.id);
       if (!deleted) {
         return res.status(404).json({ message: "Server not found" });
@@ -3676,7 +3678,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const command = {
         type: "command",
         commandId,
-        action: "backup.status",
+        action: "backup.list",
         params: {},
         timestamp: new Date().toISOString()
       };

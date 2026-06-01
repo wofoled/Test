@@ -132,6 +132,9 @@ function ScriptCard({ script, onEdit, onDelete }: ScriptCardProps) {
                   )}
                 </Button>
               </div>
+              <p className="text-xs text-amber-600 dark:text-amber-400">
+                Внимание: команда выполняет скрипт напрямую из сети. Используйте только в доверенной среде и только если вы уверены в содержимом скрипта.
+              </p>
             </div>
           ) : (
             <div className="text-xs sm:text-sm text-muted-foreground bg-muted p-2 sm:p-3 rounded">

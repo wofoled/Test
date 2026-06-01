@@ -7,7 +7,8 @@ import { telegramService } from "./services/TelegramService";
 import { getTelegramConfig } from "./utils/telegram-config";
 import cron from "node-cron";
 
-const OFFLINE_TIMEOUT = 5 * 60 * 1000; // 5 minutes in milliseconds
+// Allow override via env (useful when agent metricsInterval > 5 min)
+const OFFLINE_TIMEOUT = parseInt(process.env.OFFLINE_TIMEOUT_MS || "", 10) || 5 * 60 * 1000;
 const CHECK_INTERVAL = 30 * 1000; // 30 seconds in milliseconds
 const CLEANUP_INTERVAL = 15 * 60 * 1000; // 15 minutes in milliseconds
 const METRICS_RETENTION_DAYS = parseInt(process.env.METRICS_RETENTION_DAYS || "30", 10);
@@ -121,8 +122,10 @@ export async function runBackupJob(): Promise<void> {
     const result = await backupService.runBackupJob();
     
     if (result.success) {
-      log(`Backup completed successfully: ${result.message}`);
-      if (result.artifacts && result.artifacts.length > 0) {
+      if (!result.artifacts || result.artifacts.length === 0) {
+        log(`Backup completed but returned no artifacts — treat result with caution`);
+      } else {
+        log(`Backup completed successfully: ${result.message}`);
         log(`Backup artifacts: ${result.artifacts.join(", ")}`);
       }
       

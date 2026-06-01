@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 interface WebSocketMessage {
-  type: "metrics" | "server_status" | "trigger_alert" | "command_completed" | "log_update";
+  type:
+    | "metrics"
+    | "server_status"
+    | "server_offline"
+    | "trigger_alert"
+    | "command_result"
+    | "command_completed"
+    | "terminal_output"
+    | "terminal_exit"
+    | "logs_stream_output"
+    | "log_stream"
+    | "log_update"
+    | string;
   serverId: string;
   data?: {
     status?: string;
@@ -16,6 +29,8 @@ interface WebSocketMessage {
   error?: string;
   streamId?: string;
   lines?: string[];
+  output?: string;
+  exitCode?: number;
 }
 
 interface UseWebSocketReturn {
@@ -68,7 +83,9 @@ export function useWebSocket(enabled: boolean = true): UseWebSocketReturn {
           if (!isMounted.current) return;
           try {
             const message: WebSocketMessage = JSON.parse(event.data);
-            setLastMessage(message);
+            flushSync(() => {
+              setLastMessage(message);
+            });
           } catch (error) {
             console.error("Failed to parse WebSocket message:", error);
           }

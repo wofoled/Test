@@ -107,10 +107,14 @@ export default function DashboardModule() {
       const widget = widgets.find((w) => w.id === item.i);
       if (!widget) return null;
 
-      const position = JSON.stringify({ x: item.x, y: item.y });
-      const size = JSON.stringify({ w: item.w, h: item.h });
+      const newPosition = JSON.stringify({ x: item.x, y: item.y });
+      const newSize = JSON.stringify({ w: item.w, h: item.h });
 
-      return { id: widget.id, position, size };
+      const currentPosition = widget.position || "{}";
+      const currentSize = widget.size || "{}";
+      if (newPosition === currentPosition && newSize === currentSize) return null;
+
+      return { id: widget.id, position: newPosition, size: newSize };
     }).filter(Boolean) as { id: string; position: string; size: string }[];
 
     if (updates.length > 0) {
