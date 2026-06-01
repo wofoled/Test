@@ -92,6 +92,7 @@ export interface IStorage {
   deleteTrigger(id: string): Promise<boolean>;
 
   getAlertHistory(serverId: string, limit?: number): Promise<AlertHistory[]>;
+  getUnresolvedAlerts(serverId: string): Promise<AlertHistory[]>;
   createAlertHistory(alert: InsertAlertHistory): Promise<AlertHistory>;
   updateAlertHistory(id: string, data: { resolvedAt: Date }): Promise<AlertHistory | undefined>;
   deleteAlertHistoryByDate(beforeDate: Date): Promise<number>;
@@ -1294,6 +1295,11 @@ export class MemStorage implements IStorage {
     return alerts;
   }
 
+  async getUnresolvedAlerts(serverId: string): Promise<AlertHistory[]> {
+    return Array.from(this.alertHistory.values())
+      .filter(alert => alert.serverId === serverId && alert.resolvedAt === null);
+  }
+
   async createAlertHistory(insertAlert: InsertAlertHistory): Promise<AlertHistory> {
     const id = randomUUID();
     const alert: AlertHistory = {
@@ -1775,7 +1781,7 @@ export class MemStorage implements IStorage {
 }
 
 import { db } from "./db";
-import { eq, and, or, desc, sql as drizzleSql, lte, gte, lt, inArray } from "drizzle-orm";
+import { eq, and, or, desc, sql as drizzleSql, lte, gte, lt, inArray, isNull } from "drizzle-orm";
 import { users, categories, notes, sites, siteCategories, files, fileCategories, servers, serverGroups, serverTags, metrics, aggregatedMetrics, triggers, alertHistory, dashboardWidgets, reminders, telegramSettings, scripts, auditLogs } from "@shared/schema";
 
 export class PgStorage implements IStorage {
@@ -2761,6 +2767,11 @@ export class PgStorage implements IStorage {
     return await db.select().from(alertHistory)
       .where(eq(alertHistory.serverId, serverId))
       .orderBy(desc(alertHistory.firedAt));
+  }
+
+  async getUnresolvedAlerts(serverId: string): Promise<AlertHistory[]> {
+    return await db.select().from(alertHistory)
+      .where(and(eq(alertHistory.serverId, serverId), isNull(alertHistory.resolvedAt)));
   }
 
   async createAlertHistory(insertAlert: InsertAlertHistory): Promise<AlertHistory> {

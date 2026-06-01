@@ -39,6 +39,9 @@ const agentClients = new Map<string, AgentWebSocket>();
 const browserClients = new Set<BrowserWebSocket>();
 const terminalClients = new Map<string, TerminalWebSocket>();
 const pendingCommands = new Map<string, string>();
+// Buffer for command results that arrived while no browser was connected (#9)
+const pendingCommandResults: any[] = [];
+const MAX_PENDING_COMMAND_RESULTS = 50;
 // Track pending acknowledgments for command delivery verification
 interface PendingAck {
   command: any;
@@ -234,6 +237,17 @@ export function setupWebSocket(server: Server): void {
       
       browserClients.add(browserWs);
       log(`Browser WebSocket connected. User: ${browserWs.userId}. Total: ${browserClients.size}`);
+
+      // Flush any command results buffered while no browser was connected
+      if (pendingCommandResults.length > 0) {
+        const toFlush = pendingCommandResults.splice(0);
+        log(`[Command Result] Flushing ${toFlush.length} buffered results to reconnected browser`);
+        for (const msg of toFlush) {
+          if (browserWs.readyState === WebSocket.OPEN) {
+            browserWs.send(JSON.stringify(msg));
+          }
+        }
+      }
     }
 
     browserWs.on("pong", () => {
@@ -590,7 +604,7 @@ async function handleAgentMessage(ws: AgentWebSocket, message: any): Promise<voi
       
       // Broadcast result to clients
       // Use commandAction from pendingCommands or fallback to message.action
-      broadcastToClients({
+      const commandResultMsg = {
         type: 'command_completed',
         serverId: ws.serverId,
         commandId: message.commandId,
@@ -598,7 +612,18 @@ async function handleAgentMessage(ws: AgentWebSocket, message: any): Promise<voi
         success: message.success,
         data: message.data,
         error: message.error
-      });
+      };
+
+      if (browserClients.size === 0) {
+        // No browser connected — buffer the result so it can be delivered on reconnect
+        pendingCommandResults.push(commandResultMsg);
+        if (pendingCommandResults.length > MAX_PENDING_COMMAND_RESULTS) {
+          pendingCommandResults.shift();
+        }
+        log(`[Command Result] No browser connected, buffered result for ${commandIdShort}... (${pendingCommandResults.length} buffered)`);
+      } else {
+        broadcastToClients(commandResultMsg);
+      }
       break;
     
     case 'command_received':

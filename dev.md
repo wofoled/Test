@@ -95,7 +95,7 @@ case 'log_stream':   // строка 618
 
 ## СЕРЬЁЗНЫЕ ПРОБЛЕМЫ
 
-### 7. Потеря состояния триггеров при перезапуске сервера
+### 7. ✅ ИСПРАВЛЕНО Потеря состояния триггеров при перезапуске сервера
 
 **Файл:** `server/routes.ts`, строки 71–73
 
@@ -112,7 +112,7 @@ const activeAlerts        = new Map<string, string>();
 
 ---
 
-### 8. `triggerConditionMet` не начинает отсчёт если cooldown не прошёл
+### 8. ✅ ИСПРАВЛЕНО `triggerConditionMet` не начинает отсчёт если cooldown не прошёл
 
 **Файл:** `server/routes.ts`, строки 318–330
 
@@ -128,7 +128,7 @@ if (!firstMetTime) {
 
 ---
 
-### 9. Fire-and-forget команды: результат теряется если клиент отключился
+### 9. ✅ ИСПРАВЛЕНО Fire-and-forget команды: результат теряется если клиент отключился
 
 **Файл:** `server/routes.ts`, все endpoint'ы команд к агенту
 
@@ -289,7 +289,7 @@ params: { pid: parseInt(pid, 10), signal },
 
 ---
 
-### 24. Вся бизнес-логика триггеров в одном файле `routes.ts`
+### 24. ✅ ИСПРАВЛЕНО Вся бизнес-логика триггеров в одном файле `routes.ts`
 
 `evaluateTriggersInternal` со всей логикой Telegram, recovery, escalation, cooldown — находится внутри `routes.ts` (4000 строк). Это делает её невозможной для unit-тестирования изолированно.
 
@@ -306,7 +306,7 @@ Blue/green деплой, OOM-рестарт, плановое обновлени
 
 ---
 
-### 26. `ServersModule.tsx` — монолитный файл на 6079 строк
+### 26. ✅ ИСПРАВЛЕНО `ServersModule.tsx` — монолитный файл на 6079 строк
 
 **Файл:** `client/src/components/ServersModule.tsx`
 
@@ -628,9 +628,9 @@ curl ${window.location.origin}/api/scripts/${script.id}.sh | bash
 | 4 | ✅ | `MonitoringService.evaluateTriggers` — мёртвый код с расходящейся логикой | MonitoringService.ts | 🔴 Критично |
 | 5 | ✅ | `logs_stream_output` vs `log_stream`: стриминг логов не работает | agent.py, websocket.ts | 🔴 Критично |
 | 6 | ✅ | `terminal_exit` не обрабатывается сервером | websocket.ts | 🟠 Серьёзно |
-| 7 | — | Потеря состояния триггеров при рестарте (recovery не отправляется) | routes.ts | 🟠 Серьёзно |
-| 8 | — | `triggerConditionMet` не стартует если cooldown не прошёл | routes.ts | 🟠 Серьёзно |
-| 9 | — | Результат команды теряется при disconnect браузера | routes.ts | 🟠 Серьёзно |
+| 7 | ✅ | Потеря состояния триггеров при рестарте (recovery не отправляется) | routes.ts | 🟠 Серьёзно |
+| 8 | ✅ | `triggerConditionMet` не стартует если cooldown не прошёл | routes.ts | 🟠 Серьёзно |
+| 9 | ✅ | Результат команды теряется при disconnect браузера | routes.ts | 🟠 Серьёзно |
 | 10 | ✅ | Нет таймаута на `command_result` | websocket.ts, useWebSocket.ts | 🟠 Серьёзно |
 | 11 | ✅ | URL через `.replace('/api/metrics', '')` — хрупко | agent.py | 🟠 Серьёзно |
 | 12 | ✅ | SSL verify=False жёстко прошит | agent.py | 🟠 Серьёзно |
@@ -645,9 +645,9 @@ curl ${window.location.origin}/api/scripts/${script.id}.sh | bash
 | 21 | ✅ | Нет whitelist для `service/:action` и `system/:action` | routes.ts | 🟡 Среднее |
 | 22 | ✅ | PID не валидируется, может быть NaN | routes.ts | 🟡 Среднее |
 | 23 | ✅ | Дублирование логики триггеров | routes.ts, MonitoringService.ts | 🟡 Среднее |
-| 24 | — | Вся логика триггеров в routes.ts, нетестируемо | routes.ts | 🟡 Среднее |
-| 25 | — | In-memory Maps без персистентности | routes.ts, websocket.ts | 🟡 Среднее |
-| 26 | — | ServersModule.tsx — 6079 строк | ServersModule.tsx | 🟡 Среднее |
+| 24 | ✅ | Вся логика триггеров в routes.ts, нетестируемо | routes.ts → TriggerEvaluationService.ts | 🟡 Среднее |
+| 25 | ~️ | In-memory Maps без персистентности (критичные Maps rebuilt из DB — см. #7) | routes.ts, websocket.ts | 🟡 Среднее |
+| 26 | ✅ | ServersModule.tsx — 6079 строк → компоненты вынесены в server-detail/ | ServersModule.tsx | 🟡 Среднее |
 | 27 | ✅ | `WebSocketMessage.type` неполный union | useWebSocket.ts | 🟡 Среднее |
 | 28 | ✅ | `lastMessage` не очередь — быстрые сообщения могут теряться | useWebSocket.ts | 🟡 Среднее |
 | 29 | ✅ | `staleTime: Infinity` — данные никогда не обновляются автоматически | queryClient.ts | 🟡 Среднее |

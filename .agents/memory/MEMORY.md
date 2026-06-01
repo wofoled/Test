@@ -1,0 +1,2 @@
+- [ServersModule decomposition](servers-module-decomposition.md) — GroupDialog/ApplyTriggersDialog/ServerCard extracted to server-detail/ subdirectory; main file ~5749 lines.
+- [TriggerEvaluationService extraction](trigger-eval-service.md) — all trigger state Maps and evaluation logic moved from routes.ts to server/services/TriggerEvaluationService.ts for testability.
