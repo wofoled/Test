@@ -1579,8 +1579,42 @@ class CommandHandler:
         except Exception as e:
             raise Exception(f"Ping failed: {str(e)}")
     
+    def _has_journalctl(self) -> bool:
+        """Check if journalctl is available"""
+        import shutil
+        return shutil.which('journalctl') is not None
+
+    def _read_journal(self, unit: Optional[str], limit: int, search_term: Optional[str],
+                      level: Optional[str], since: Optional[str]) -> List[Dict[str, Any]]:
+        """Read logs from journald via journalctl"""
+        import subprocess, re
+        cmd = ['journalctl', '--no-pager', '-n', str(limit), '--output=short-iso']
+        if unit:
+            cmd += ['-u', unit]
+        if since:
+            cmd += ['--since', since]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        lines_raw = result.stdout.strip().split('\n') if result.stdout.strip() else []
+        filtered = []
+        for line in lines_raw:
+            if not line.strip():
+                continue
+            if search_term and search_term.lower() not in line.lower():
+                continue
+            if level and level.upper() not in line.upper():
+                continue
+            ts_match = re.match(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})', line)
+            timestamp = ts_match.group(1) if ts_match else None
+            level_found = None
+            for lvl in ['ERROR', 'CRIT', 'WARN', 'WARNING', 'INFO', 'DEBUG', 'NOTICE']:
+                if lvl in line.upper():
+                    level_found = 'ERROR' if lvl in ('ERROR', 'CRIT') else ('WARN' if lvl in ('WARN', 'WARNING') else lvl)
+                    break
+            filtered.append({"timestamp": timestamp, "level": level_found or "INFO", "text": line})
+        return filtered
+
     def handle_logs_read(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Read logs with filtering"""
+        """Read logs with filtering — supports file-based sources and journald"""
         import subprocess
         import re
         
@@ -1591,21 +1625,56 @@ class CommandHandler:
             limit = params.get('limit', 100)
             since = params.get('since', None)
             
+            # Journal/systemd sources — use journalctl directly
+            journal_unit_map = {
+                'journal': None,           # all journal entries
+                'kernel': None,            # use -k flag below
+                'nginx': 'nginx',
+                'apache': 'apache2',
+                'mysql': 'mysql',
+                'postgresql': 'postgresql',
+                'ssh': 'ssh',
+            }
+            
+            if source in journal_unit_map and self._has_journalctl():
+                unit = journal_unit_map[source]
+                # kernel logs: add --dmesg flag
+                import subprocess as _sp
+                if source == 'kernel':
+                    cmd = ['journalctl', '--no-pager', '-n', str(limit), '-k', '--output=short-iso']
+                    result = _sp.run(cmd, capture_output=True, text=True, timeout=15)
+                    raw_lines = result.stdout.strip().split('\n') if result.stdout.strip() else []
+                    filtered = []
+                    for line in raw_lines:
+                        if not line.strip(): continue
+                        if search_term and search_term.lower() not in line.lower(): continue
+                        if level and level.upper() not in line.upper(): continue
+                        filtered.append({"timestamp": None, "level": "INFO", "text": line})
+                    return {"lines": filtered, "source": source}
+                return {"lines": self._read_journal(unit, limit, search_term, level, since), "source": source}
+
             log_paths = {
                 'syslog': '/var/log/syslog',
                 'auth': '/var/log/auth.log',
+                'kern': '/var/log/kern.log',
                 'nginx-error': '/var/log/nginx/error.log',
                 'nginx-access': '/var/log/nginx/access.log',
                 'apache-error': '/var/log/apache2/error.log',
                 'mysql-error': '/var/log/mysql/error.log',
             }
-            
+
+            # If source not in log_paths but journalctl is available, fall back to journal
             if source not in log_paths:
-                raise Exception(f"Invalid log source: {source}. Allowed sources: {', '.join(log_paths.keys())}")
+                if self._has_journalctl():
+                    return {"lines": self._read_journal(None, limit, search_term, level, since), "source": "journal", "note": f"Source '{source}' not found; showing journal"}
+                raise Exception(f"Invalid log source: {source}. Allowed: {', '.join(list(log_paths.keys()) + list(journal_unit_map.keys()))}")
             
             log_path = log_paths[source]
             
+            # File not found — fall back to journalctl if available
             if not os.path.exists(log_path):
+                if self._has_journalctl():
+                    return {"lines": self._read_journal(None, limit, search_term, level, since), "source": "journal", "note": f"{log_path} not found; showing journal"}
                 return {"lines": [], "message": f"Log file not found: {log_path}"}
             
             cmd = ['tail', '-n', str(limit), log_path]
@@ -1654,36 +1723,53 @@ class CommandHandler:
         return self.handle_logs_read(params)
 
     def handle_logs_tail(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Start tailing a log file; streams lines via WebSocket logs_tail_output events"""
+        """Start tailing a log file or journal; streams lines via WebSocket logs_stream_output events"""
         import subprocess
-        session_id = params.get('sessionId')
+        # Accept both sessionId and streamId for compatibility
+        session_id = params.get('sessionId') or params.get('streamId')
         source = params.get('source', 'syslog')
         if not session_id:
-            raise Exception("sessionId is required")
+            raise Exception("sessionId (or streamId) is required")
+        if session_id in self.log_streams:
+            raise Exception(f"Log stream {session_id} already active")
 
         log_paths = {
             'syslog':        '/var/log/syslog',
             'auth':          '/var/log/auth.log',
             'messages':      '/var/log/messages',
             'kern':          '/var/log/kern.log',
+            'kernel':        '/var/log/kern.log',
             'nginx-error':   '/var/log/nginx/error.log',
             'nginx-access':  '/var/log/nginx/access.log',
             'apache-error':  '/var/log/apache2/error.log',
             'mysql-error':   '/var/log/mysql/error.log',
         }
-        log_path = params.get('path') or log_paths.get(source)
-        if not log_path:
-            raise Exception(f"Unknown log source '{source}'. Use 'path' param for custom files.")
-        if not os.path.exists(log_path):
-            raise Exception(f"Log file not found: {log_path}")
-        if session_id in self.log_streams:
-            raise Exception(f"Log stream {session_id} already active")
 
-        proc = subprocess.Popen(
-            ['tail', '-f', '-n', str(params.get('lines', 50)), log_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL
-        )
+        custom_path = params.get('path')
+        log_path = custom_path or log_paths.get(source)
+
+        # Journal sources — use journalctl -f
+        journal_unit_map = {
+            'journal': None, 'kernel': None,
+            'nginx': 'nginx', 'apache': 'apache2',
+            'mysql': 'mysql', 'postgresql': 'postgresql', 'ssh': 'ssh',
+        }
+        use_journal = (source in journal_unit_map and self._has_journalctl() and not custom_path) or \
+                      (log_path and not os.path.exists(log_path) and self._has_journalctl())
+
+        if use_journal:
+            cmd = ['journalctl', '--no-pager', '-f', '-n', str(params.get('lines', 50)), '--output=short-iso']
+            unit = journal_unit_map.get(source)
+            if unit:
+                cmd += ['-u', unit]
+        elif log_path and os.path.exists(log_path):
+            cmd = ['tail', '-f', '-n', str(params.get('lines', 50)), log_path]
+        elif not log_path:
+            raise Exception(f"Unknown log source '{source}'. Use 'path' param for custom files.")
+        else:
+            raise Exception(f"Log file not found: {log_path}")
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.log_streams[session_id] = proc
 
         def _stream_log():
@@ -1693,8 +1779,9 @@ class CommandHandler:
                         break
                     if self.ws_client:
                         self.ws_client.send_message({
-                            'type': 'logs_tail_output',
+                            'type': 'logs_stream_output',
                             'sessionId': session_id,
+                            'streamId': session_id,
                             'line': raw_line.decode('utf-8', errors='replace').rstrip('\n')
                         })
             except Exception:
@@ -1703,13 +1790,14 @@ class CommandHandler:
                 self.log_streams.pop(session_id, None)
 
         threading.Thread(target=_stream_log, daemon=True).start()
-        return {"message": f"Log tail started for {log_path}", "sessionId": session_id}
+        effective_source = ('journal' if use_journal else log_path) or source
+        return {"message": f"Log tail started for {effective_source}", "sessionId": session_id, "streamId": session_id}
 
     def handle_logs_tail_stop(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Stop an active log tail stream"""
-        session_id = params.get('sessionId')
+        session_id = params.get('sessionId') or params.get('streamId')
         if not session_id:
-            raise Exception("sessionId is required")
+            raise Exception("sessionId (or streamId) is required")
         proc = self.log_streams.pop(session_id, None)
         if proc and hasattr(proc, 'terminate'):
             try:
@@ -2164,12 +2252,29 @@ class CommandHandler:
             if not command:
                 raise Exception("Command is required")
             
-            safe_commands = ['ls', 'pwd', 'whoami', 'date', 'uptime', 'df', 'free', 'top', 'ps', 'netstat', 'ss', 'cat', 'grep', 'tail', 'head', 'docker', 'systemctl', 'service']
+            safe_commands = {
+                'ls', 'pwd', 'whoami', 'date', 'uptime', 'df', 'free', 'top', 'ps',
+                'netstat', 'ss', 'cat', 'grep', 'tail', 'head', 'docker', 'systemctl',
+                'service', 'ping', 'curl', 'wget', 'ip', 'ifconfig', 'hostname',
+                'uname', 'lsof', 'echo', 'which', 'du', 'find', 'awk', 'sed',
+                'sort', 'wc', 'env', 'printenv', 'journalctl', 'dmesg', 'lscpu',
+                'lsmem', 'lsblk', 'lsusb', 'lspci', 'iostat', 'vmstat', 'sar',
+                'nmap', 'traceroute', 'tracepath', 'nslookup', 'dig', 'host',
+                'id', 'groups', 'who', 'w', 'last', 'lastlog', 'history',
+                'apt', 'apt-get', 'dpkg', 'rpm', 'yum', 'dnf', 'pip', 'pip3',
+                'python', 'python3', 'node', 'npm', 'git', 'tar', 'gzip', 'unzip',
+                'zip', 'rsync', 'scp', 'chmod', 'chown', 'mkdir', 'touch', 'rm',
+                'cp', 'mv', 'ln', 'stat', 'file', 'md5sum', 'sha256sum',
+                'kill', 'killall', 'pkill', 'nice', 'renice', 'nohup',
+                'crontab', 'at', 'watch', 'timeout', 'time'
+            }
             
             cmd_args = shlex.split(command)
             first_word = cmd_args[0] if cmd_args else ""
-            if first_word not in safe_commands:
-                raise Exception(f"Command not allowed: {first_word}")
+            # Strip path prefix (e.g. /usr/bin/ls -> ls)
+            first_word_base = os.path.basename(first_word)
+            if first_word_base not in safe_commands and first_word not in safe_commands:
+                raise Exception(f"Command not allowed: {first_word}. Use the terminal for unrestricted access.")
             
             result = subprocess.run(
                 cmd_args,
@@ -4279,6 +4384,10 @@ def main() -> None:
         def _run():
             try:
                 params = message.get('params', {})
+                # Pass top-level sessionId into params so terminal handlers receive it
+                top_session_id = message.get('sessionId')
+                if top_session_id and 'sessionId' not in params:
+                    params = {**params, 'sessionId': top_session_id}
 
                 # Parse action (format: "docker.list_containers" or just "file_list")
                 if '.' in action:

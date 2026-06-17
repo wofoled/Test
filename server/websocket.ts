@@ -390,12 +390,14 @@ export function setupWebSocket(server: Server): void {
     
     sendCommandToAgent(serverId, {
       type: 'command',
+      commandId: crypto.randomUUID(),
       commandType: 'terminal',
       action: 'start',
       sessionId: sessionId,
       params: {
         cols: 80,
-        rows: 24
+        rows: 24,
+        sessionId: sessionId
       }
     });
 
@@ -406,22 +408,26 @@ export function setupWebSocket(server: Server): void {
         if (message.type === 'input') {
           sendCommandToAgent(serverId, {
             type: 'command',
+            commandId: crypto.randomUUID(),
             commandType: 'terminal',
             action: 'input',
             sessionId: sessionId,
             params: {
-              data: message.data
+              data: message.data,
+              sessionId: sessionId
             }
           });
         } else if (message.type === 'resize') {
           sendCommandToAgent(serverId, {
             type: 'command',
+            commandId: crypto.randomUUID(),
             commandType: 'terminal',
             action: 'resize',
             sessionId: sessionId,
             params: {
               cols: message.cols,
-              rows: message.rows
+              rows: message.rows,
+              sessionId: sessionId
             }
           });
         }
@@ -440,10 +446,13 @@ export function setupWebSocket(server: Server): void {
       
       sendCommandToAgent(serverId, {
         type: 'command',
+        commandId: crypto.randomUUID(),
         commandType: 'terminal',
         action: 'stop',
         sessionId: sessionId,
-        params: {}
+        params: {
+          sessionId: sessionId
+        }
       });
     });
 
