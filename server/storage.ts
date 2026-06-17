@@ -96,6 +96,7 @@ export interface IStorage {
   createAlertHistory(alert: InsertAlertHistory): Promise<AlertHistory>;
   updateAlertHistory(id: string, data: { resolvedAt: Date }): Promise<AlertHistory | undefined>;
   deleteAlertHistoryByDate(beforeDate: Date): Promise<number>;
+  deleteAuditLogsByDate(beforeDate: Date): Promise<number>;
 
   getDashboardWidgets(userId: string): Promise<DashboardWidget[]>;
   getDashboardWidget(id: string): Promise<DashboardWidget | undefined>;
@@ -1336,6 +1337,10 @@ export class MemStorage implements IStorage {
     
     alertsToDelete.forEach(a => this.alertHistory.delete(a.id));
     return alertsToDelete.length;
+  }
+
+  async deleteAuditLogsByDate(beforeDate: Date): Promise<number> {
+    return 0;
   }
 
   async getDashboardWidgets(userId: string): Promise<DashboardWidget[]> {
@@ -2796,6 +2801,14 @@ export class PgStorage implements IStorage {
   async deleteAlertHistoryByDate(beforeDate: Date): Promise<number> {
     const result = await db.delete(alertHistory)
       .where(lte(alertHistory.firedAt, beforeDate))
+      .returning();
+    
+    return result.length;
+  }
+
+  async deleteAuditLogsByDate(beforeDate: Date): Promise<number> {
+    const result = await db.delete(auditLogs)
+      .where(lte(auditLogs.timestamp, beforeDate))
       .returning();
     
     return result.length;

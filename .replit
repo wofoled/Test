@@ -22,67 +22,11 @@ run = "NODE_ENV=production npm run start & python3 monitoring_agent.py & wait"
 [deployment]
 deploymentTarget = "autoscale"
 build = ["npm", "run", "build"]
-run = ["npm", "run", "start"]
+run = ["node", "./dist/index.cjs"]
 
 [[ports]]
 localPort = 5000
 externalPort = 80
-
-[[ports]]
-localPort = 34219
-externalPort = 3000
-
-[[ports]]
-localPort = 34341
-externalPort = 3002
-
-[[ports]]
-localPort = 34621
-externalPort = 5000
-
-[[ports]]
-localPort = 35093
-externalPort = 8008
-
-[[ports]]
-localPort = 35629
-externalPort = 6800
-
-[[ports]]
-localPort = 36153
-externalPort = 3003
-
-[[ports]]
-localPort = 36667
-externalPort = 8000
-
-[[ports]]
-localPort = 36931
-externalPort = 8081
-
-[[ports]]
-localPort = 39185
-externalPort = 3001
-
-[[ports]]
-localPort = 39629
-externalPort = 4200
-
-[[ports]]
-localPort = 40063
-externalPort = 6000
-
-[[ports]]
-localPort = 41661
-externalPort = 8080
-
-[[ports]]
-localPort = 43337
-externalPort = 9000
-
-[[ports]]
-localPort = 44737
-externalPort = 5173
 
 [env]
 PORT = "5000"
@@ -122,3 +66,4 @@ AGENT_USER = "root"
 
 [agent]
 expertMode = true
+stack = "FULLSTACK_JS"
