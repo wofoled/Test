@@ -1445,11 +1445,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/servers/:id/regenerate-key", requireAuth, async (req, res) => {
     try {
-      const server = await storage.regenerateApiKey(req.params.id);
+      const serverId = req.params.id;
+      const agentOnline = isAgentConnected(serverId);
+
+      const server = await storage.regenerateApiKey(serverId);
       if (!server) {
         return res.status(404).json({ message: "Server not found" });
       }
-      res.json(server);
+
+      // Notify agent about new API key while WebSocket is still alive
+      if (agentOnline) {
+        const commandId = crypto.randomUUID();
+        sendCommandToAgent(serverId, {
+          type: "command",
+          commandId,
+          action: "agent.update_config",
+          params: { api_key: server.apiKey },
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      res.json({ ...server, agentNotified: agentOnline });
     } catch (error) {
       res.status(500).json({ message: "Failed to regenerate API key" });
     }
@@ -2729,7 +2745,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { id: serverId, serviceName, action } = req.params;
 
-      const ALLOWED_SERVICE_ACTIONS = new Set(["start", "stop", "restart", "status", "enable", "disable"]);
+      const ALLOWED_SERVICE_ACTIONS = new Set(["start", "stop", "restart", "status", "enable", "disable", "logs", "reload"]);
       if (!ALLOWED_SERVICE_ACTIONS.has(action)) {
         return res.status(400).json({ message: `Invalid service action: ${action}` });
       }
@@ -3065,7 +3081,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const { id: serverId, action } = req.params;
       const params = req.body || {};
 
-      const ALLOWED_SYSTEM_ACTIONS = new Set(["reboot", "shutdown", "update", "info"]);
+      const ALLOWED_SYSTEM_ACTIONS = new Set(["reboot", "shutdown", "update", "info", "disk_usage", "cleanup", "find_large_files"]);
       if (!ALLOWED_SYSTEM_ACTIONS.has(action)) {
         return res.status(400).json({ message: `Invalid system action: ${action}` });
       }

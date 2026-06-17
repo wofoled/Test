@@ -147,7 +147,7 @@ ALLOWED_COMMANDS = {
                'pull_image', 'remove_image', 'prune'],
     'service': ['list', 'start', 'stop', 'restart', 'enable', 'disable', 'status', 'reload', 'logs'],
     'cron': ['list', 'add', 'edit', 'delete', 'enable', 'disable', 'run_now'],
-    'system': ['reboot', 'shutdown', 'update_packages', 'cleanup', 'disk_usage', 'find_large_files'],
+    'system': ['reboot', 'shutdown', 'update_packages', 'update', 'info', 'cleanup', 'disk_usage', 'find_large_files'],
     'process': ['list', 'kill', 'search'],
     'logs': ['view', 'read', 'tail', 'tail_stop', 'download'],
     'network': ['connections', 'listening_ports', 'list_ports', 'list_connections', 'ping'],
@@ -155,7 +155,7 @@ ALLOWED_COMMANDS = {
     'backup': ['status', 'list'],
     'shell': ['execute'],
     'terminal': ['start', 'input', 'resize', 'stop'],
-    'agent': ['check_update', 'force_update', 'status', 'get_version', 'get_update_status']
+    'agent': ['check_update', 'force_update', 'status', 'get_version', 'get_update_status', 'update_config']
 }
 
 
@@ -1309,6 +1309,106 @@ class CommandHandler:
         except subprocess.TimeoutExpired:
             raise Exception("Package update timed out (10 min limit)")
 
+    def handle_system_update(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Alias for system.update_packages — update system packages"""
+        return self.handle_system_update_packages(params)
+
+    def handle_system_info(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Return detailed system information"""
+        import subprocess, platform
+        info: Dict[str, Any] = {}
+        # OS info
+        try:
+            with open('/etc/os-release') as f:
+                os_release = {}
+                for line in f:
+                    line = line.strip()
+                    if '=' in line:
+                        k, v = line.split('=', 1)
+                        os_release[k] = v.strip('"')
+            info['os'] = os_release.get('PRETTY_NAME') or os_release.get('NAME', platform.system())
+            info['osId'] = os_release.get('ID', '')
+            info['osVersion'] = os_release.get('VERSION_ID', '')
+        except Exception:
+            info['os'] = platform.system()
+        # Hostname / kernel
+        info['hostname'] = platform.node()
+        info['kernel'] = platform.release()
+        info['arch'] = platform.machine()
+        info['pythonVersion'] = platform.python_version()
+        # Uptime
+        try:
+            with open('/proc/uptime') as f:
+                uptime_secs = float(f.read().split()[0])
+            days = int(uptime_secs // 86400)
+            hours = int((uptime_secs % 86400) // 3600)
+            minutes = int((uptime_secs % 3600) // 60)
+            info['uptimeSeconds'] = int(uptime_secs)
+            info['uptime'] = f"{days}d {hours}h {minutes}m"
+        except Exception:
+            info['uptime'] = 'unknown'
+        # CPU
+        try:
+            cpu_count = psutil.cpu_count(logical=True)
+            cpu_phys = psutil.cpu_count(logical=False)
+            cpu_freq = psutil.cpu_freq()
+            info['cpuCores'] = cpu_count
+            info['cpuPhysicalCores'] = cpu_phys
+            if cpu_freq:
+                info['cpuFreqMHz'] = round(cpu_freq.current, 1)
+            # CPU model
+            cpu_model = 'unknown'
+            try:
+                with open('/proc/cpuinfo') as f:
+                    for line in f:
+                        if line.startswith('model name'):
+                            cpu_model = line.split(':', 1)[1].strip()
+                            break
+            except Exception:
+                pass
+            info['cpuModel'] = cpu_model
+        except Exception:
+            pass
+        # Memory
+        try:
+            mem = psutil.virtual_memory()
+            info['memTotalMB'] = round(mem.total / 1024 / 1024, 1)
+            info['memUsedMB'] = round(mem.used / 1024 / 1024, 1)
+            info['memAvailMB'] = round(mem.available / 1024 / 1024, 1)
+            info['memPercent'] = mem.percent
+            swap = psutil.swap_memory()
+            info['swapTotalMB'] = round(swap.total / 1024 / 1024, 1)
+            info['swapUsedMB'] = round(swap.used / 1024 / 1024, 1)
+        except Exception:
+            pass
+        # Disk
+        try:
+            disk = psutil.disk_usage('/')
+            info['diskTotalGB'] = round(disk.total / 1024**3, 2)
+            info['diskUsedGB'] = round(disk.used / 1024**3, 2)
+            info['diskFreeGB'] = round(disk.free / 1024**3, 2)
+            info['diskPercent'] = disk.percent
+        except Exception:
+            pass
+        # Network interfaces
+        try:
+            addrs = psutil.net_if_addrs()
+            ifaces = {}
+            for iface, addr_list in addrs.items():
+                for addr in addr_list:
+                    if addr.family.name == 'AF_INET':
+                        ifaces[iface] = addr.address
+            info['networkInterfaces'] = ifaces
+        except Exception:
+            pass
+        # Load average
+        try:
+            load = psutil.getloadavg()
+            info['loadAvg'] = {'1m': round(load[0], 2), '5m': round(load[1], 2), '15m': round(load[2], 2)}
+        except Exception:
+            pass
+        return info
+
     def handle_process_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """List running processes with extended information"""
         try:
@@ -2240,7 +2340,76 @@ class CommandHandler:
                 "current_version": AGENT_VERSION,
                 "error": str(e)
             }
-    
+
+    def handle_agent_update_config(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Update agent configuration (API key, hub URL) and reconnect"""
+        try:
+            new_api_key = params.get("api_key")
+            new_hub_url = params.get("hub_url")
+
+            if not new_api_key and not new_hub_url:
+                raise Exception("No configuration fields provided (api_key, hub_url)")
+
+            updated_fields = []
+
+            # Update /etc/monitoring-agent/config.json if it exists
+            config_file_path = "/etc/monitoring-agent/config.json"
+            if os.path.exists(config_file_path):
+                try:
+                    with open(config_file_path, 'r') as f:
+                        cfg = json.load(f)
+                    if new_api_key:
+                        cfg["api_key"] = new_api_key
+                        updated_fields.append("api_key in config.json")
+                    if new_hub_url:
+                        cfg["hub_url"] = new_hub_url
+                        cfg.pop("server_url", None)
+                        updated_fields.append("hub_url in config.json")
+                    with open(config_file_path, 'w') as f:
+                        json.dump(cfg, f, indent=2)
+                    logger.info(f"[CONFIG] Updated {', '.join(updated_fields)}")
+                except Exception as e:
+                    logger.error(f"[CONFIG] Failed to update config.json: {e}")
+
+            # Update .env file in agent directory if it exists
+            env_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+            if os.path.exists(env_file_path):
+                try:
+                    with open(env_file_path, 'r') as f:
+                        lines = f.readlines()
+                    new_lines = []
+                    for line in lines:
+                        if new_api_key and line.startswith("API_KEY="):
+                            new_lines.append(f"API_KEY={new_api_key}\n")
+                        elif new_hub_url and line.startswith("HUB_URL="):
+                            new_lines.append(f"HUB_URL={new_hub_url}\n")
+                        else:
+                            new_lines.append(line)
+                    with open(env_file_path, 'w') as f:
+                        f.writelines(new_lines)
+                    logger.info(f"[CONFIG] Updated .env file")
+                except Exception as e:
+                    logger.error(f"[CONFIG] Failed to update .env: {e}")
+
+            # Schedule WebSocket reconnect with new key
+            if new_api_key and self.ws_client:
+                def delayed_reconnect():
+                    time.sleep(1)
+                    try:
+                        self.ws_client.close()
+                    except Exception:
+                        pass
+                threading.Thread(target=delayed_reconnect, daemon=True).start()
+                logger.info("[CONFIG] Scheduled WebSocket reconnect with new API key")
+
+            return {
+                "success": True,
+                "message": f"Config updated: {', '.join(updated_fields) if updated_fields else 'no files found'}",
+                "reconnecting": bool(new_api_key and self.ws_client)
+            }
+        except Exception as e:
+            raise Exception(f"Failed to update config: {str(e)}")
+
     def handle_shell_execute(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Execute shell command"""
         import subprocess
